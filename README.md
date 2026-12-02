@@ -1,20 +1,24 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# Glassfolio
 
-# Run and deploy your AI Studio app
+A read-only IBKR portfolio dashboard with a React frontend, Python API, and Gemini function calling. The app starts in demo mode and does not include order-placement tools.
 
-This contains everything you need to run your app locally.
+## Run locally
 
-View your app in AI Studio: https://ai.studio/apps/drive/1m2O4BJH_LVqnTjGw9l81sty6kUZWj3C9
+1. Install frontend dependencies with `npm install`.
+2. Copy `.env.example` to `.env` and configure the backend if needed.
+3. Start the API: create and activate a virtual environment, run `python -m pip install -r backend/requirements.txt`, then run `python -m uvicorn backend.app.main:app --reload`.
+4. Start the frontend in another terminal with `npm run dev`.
 
-## Run Locally
+Open the Vite URL printed in the terminal. The Vite server proxies `/api` requests to `http://127.0.0.1:8000`.
 
-**Prerequisites:**  Node.js
+On Windows, run `.\start.ps1` to launch the API and frontend in separate PowerShell windows. Create and activate `.venv` and install the backend requirements first if needed.
 
+GitHub Actions runs frontend lint/build checks and backend tests on pushes to `main` and `glassfolio`, and on pull requests targeting `main`.
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+## Modes
+
+- `IBKR_MODE=demo` (default) uses clearly labeled sample account data and requires no broker connection.
+- `IBKR_MODE=paper` connects to a locally running TWS or IB Gateway paper account. Enable socket clients in TWS/Gateway and use its paper-trading API port. The backend only requests account, position, and historical market data.
+- Set `GOOGLE_API_KEY` to enable Gemini. Gemini receives only the read-only account tools defined by the backend. No order tool is available.
+
+Never put API keys in frontend code. Keep `.env` local and use paper trading when testing an IBKR connection.
