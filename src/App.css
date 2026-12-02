@@ -1065,6 +1065,22 @@ h1 {
   background: rgba(156, 138, 255, 0.12);
 }
 
+.assistant-answer-content {
+  min-width: 0;
+  flex: 1;
+}
+
+.model-badge {
+  display: inline-flex;
+  margin-bottom: 7px;
+  padding: 3px 6px;
+  border: 1px solid rgba(163, 147, 255, 0.13);
+  border-radius: 5px;
+  color: #bcb2f8;
+  background: rgba(163, 147, 255, 0.06);
+  font-size: 8px;
+}
+
 .assistant-answer p {
   color: #d4d4df;
   font-size: 11px;

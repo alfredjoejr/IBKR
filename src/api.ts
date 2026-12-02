@@ -62,7 +62,7 @@ export async function getHistory(symbol: string) {
 }
 
 export function askAssistant(question: string) {
-  return request<{ answer: string }>('/api/assistant', {
+  return request<{ answer: string; model: string; route: string }>('/api/assistant', {
     method: 'POST',
     body: JSON.stringify({ question }),
   })

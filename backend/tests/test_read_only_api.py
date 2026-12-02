@@ -1,12 +1,15 @@
 import asyncio
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
 from google import genai
 from google.genai import types
 
-from backend.app.main import PortfolioService, run_gemini
+from backend.app.agent import ModelSettings, RouteDecision, run_agent
+from backend.app.main import PortfolioService, app
 from backend.app.providers import DemoBroker, IBKRPaperBroker
 
 
@@ -35,9 +38,13 @@ class DemoBrokerTests(unittest.TestCase):
                 )
             )
 
-    def test_gemini_only_receives_read_only_tools(self) -> None:
+    def test_agent_routes_requests_and_exposes_only_read_tools(self) -> None:
         function_call = types.FunctionCall(name="get_account_summary", args={})
-        first_response = SimpleNamespace(
+        route_response = SimpleNamespace(
+            parsed=RouteDecision(route="fast"),
+            text='{"route":"fast"}',
+        )
+        tool_response = SimpleNamespace(
             candidates=[
                 SimpleNamespace(
                     content=types.Content(
@@ -48,7 +55,7 @@ class DemoBrokerTests(unittest.TestCase):
             ],
             text=None,
         )
-        final_response = SimpleNamespace(
+        answer_response = SimpleNamespace(
             candidates=[
                 SimpleNamespace(
                     content=types.Content(
@@ -62,21 +69,127 @@ class DemoBrokerTests(unittest.TestCase):
 
         class FakeModels:
             def __init__(self) -> None:
-                self.responses = [first_response, final_response]
-                self.configs = []
+                self.responses = [route_response, tool_response, answer_response]
+                self.calls = []
 
             def generate_content(self, **kwargs: object) -> SimpleNamespace:
-                self.configs.append(kwargs["config"])
+                self.calls.append(kwargs)
                 return self.responses.pop(0)
 
         class FakeClient:
-            def __init__(self, api_key: str) -> None:
+            def __init__(self) -> None:
                 self.models = FakeModels()
 
-        with patch.object(genai, "Client", FakeClient):
-            answer = run_gemini("test-key", "test-model", "Summarize my account", PortfolioService())
+            def __enter__(self) -> "FakeClient":
+                return self
 
-        self.assertEqual(answer, "Your account summary is ready.")
+            def __exit__(self, *args: object) -> None:
+                pass
+
+        fake_client = FakeClient()
+        settings = ModelSettings(
+            router="router-model",
+            fast="fast-model",
+            balanced="balanced-model",
+            reasoning="reasoning-model",
+            deep="deep-model",
+        )
+        with patch.object(genai, "Client", return_value=fake_client):
+            result = run_agent(
+                "test-key",
+                "Summarize my account",
+                PortfolioService(),
+                settings=settings,
+            )
+
+        self.assertEqual(result["answer"], "Your account summary is ready.")
+        self.assertEqual(result["model"], "fast-model")
+        self.assertEqual(result["route"], "fast")
+        tool_config = fake_client.models.calls[1]["config"]
+        declarations = [
+            declaration.name
+            for tool in tool_config.tools
+            for declaration in tool.function_declarations
+        ]
+        self.assertEqual(
+            declarations,
+            ["get_account_summary", "get_positions", "get_historical_bars"],
+        )
+
+    def test_agent_routes_deep_questions_to_deep_model(self) -> None:
+        class FakeModels:
+            def __init__(self) -> None:
+                self.models = []
+
+            def generate_content(self, **kwargs: object) -> SimpleNamespace:
+                self.models.append(kwargs["model"])
+                if kwargs["model"] == "router-model":
+                    return SimpleNamespace(
+                        parsed=RouteDecision(route="deep"),
+                        text='{"route":"deep"}',
+                    )
+                return SimpleNamespace(
+                    candidates=[
+                        SimpleNamespace(
+                            content=types.Content(
+                                role="model",
+                                parts=[types.Part.from_text(text="Detailed analysis.")],
+                            )
+                        )
+                    ],
+                    text="Detailed analysis.",
+                )
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.models = FakeModels()
+
+            def __enter__(self) -> "FakeClient":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+        fake_client = FakeClient()
+        settings = ModelSettings(
+            router="router-model",
+            fast="fast-model",
+            balanced="balanced-model",
+            reasoning="reasoning-model",
+            deep="deep-model",
+        )
+        with patch.object(genai, "Client", return_value=fake_client):
+            result = run_agent(
+                "test-key",
+                "Deeply analyze portfolio concentration risk",
+                PortfolioService(),
+                settings=settings,
+            )
+
+        self.assertEqual(result["route"], "deep")
+        self.assertEqual(result["model"], "deep-model")
+        self.assertEqual(fake_client.models.models, ["router-model", "deep-model"])
+
+
+class AssistantEndpointTests(unittest.TestCase):
+    def test_assistant_returns_answer_and_selected_model(self) -> None:
+        expected = {
+            "answer": "Your account summary is ready.",
+            "model": "gemini-3.5-flash-lite",
+            "route": "fast",
+        }
+        with (
+            patch.dict(os.environ, {"GOOGLE_API_KEY": "test-key"}),
+            patch("backend.app.main.run_agent", return_value=expected),
+        ):
+            response = TestClient(app).post(
+                "/api/assistant",
+                json={"question": "Summarize my account"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
+
 
 class IBKRPaperBrokerTests(unittest.TestCase):
     def test_account_summary_uses_async_read_only_connection(self) -> None:

@@ -129,6 +129,7 @@ function App() {
   const [selectedSymbol, setSelectedSymbol] = useState('')
   const [question, setQuestion] = useState('')
   const [answer, setAnswer] = useState('')
+  const [assistantModel, setAssistantModel] = useState('')
   const [assistantError, setAssistantError] = useState('')
   const [asking, setAsking] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
@@ -208,6 +209,7 @@ function App() {
     try {
       const response = await askAssistant(prompt)
       setAnswer(response.answer)
+      setAssistantModel(response.model)
       setQuestion('')
     } catch (requestError) {
       setAssistantError(
@@ -414,7 +416,10 @@ function App() {
                   <span className="assistant-answer-icon">
                     <Bot size={16} />
                   </span>
-                  <p>{answer}</p>
+                  <div className="assistant-answer-content">
+                    <span className="model-badge">{assistantModel}</span>
+                    <p>{answer}</p>
+                  </div>
                 </div>
               )}
               {assistantError && (
