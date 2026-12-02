@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from google.genai.errors import APIError
 from pydantic import BaseModel, Field, field_validator
 
+from .agent import run_agent
 from .providers import BrokerError, DemoBroker, IBKRPaperBroker
 
 load_dotenv()
@@ -131,106 +132,19 @@ async def assistant(request: AssistantRequest) -> dict[str, str]:
 
     portfolio = service()
     try:
-        answer = await asyncio.to_thread(
-            run_gemini,
+        return await asyncio.to_thread(
+            run_agent,
             api_key,
-            os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
-            request.question.strip(),
+            request.question,
             portfolio,
         )
-        return {"answer": answer}
-    except (BrokerError, ValueError) as exc:
+    except BrokerError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except (APIError, OSError, RuntimeError, TimeoutError) as exc:
+    except (APIError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
         raise HTTPException(
             status_code=502,
-            detail="Gemini request failed. Check the API key, model name, and network connection.",
-        ) from exc
-
-
-def run_gemini(
-    api_key: str,
-    model: str,
-    question: str,
-    portfolio: PortfolioService,
-) -> str:
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(api_key=api_key)
-    declarations = [
-        types.FunctionDeclaration(
-            name="get_account_summary",
-            description="Read the current account summary, including net liquidation, cash, and P&L.",
-            parameters=types.Schema(type=types.Type.OBJECT, properties={}),
-        ),
-        types.FunctionDeclaration(
-            name="get_positions",
-            description="Read all current portfolio positions and market values.",
-            parameters=types.Schema(type=types.Type.OBJECT, properties={}),
-        ),
-        types.FunctionDeclaration(
-            name="get_historical_bars",
-            description="Read approximately one month of daily historical bars for a stock ticker.",
-            parameters=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "symbol": types.Schema(
-                        type=types.Type.STRING,
-                        description="Ticker symbol, for example AAPL.",
-                    )
-                },
-                required=["symbol"],
+            detail=(
+                "The assistant could not complete this request. Check the configured "
+                "Gemini models, API access, and network connection."
             ),
-        ),
-    ]
-    tools = [types.Tool(function_declarations=declarations)]
-    contents: list[Any] = [
-        types.Content(
-            role="user",
-            parts=[
-                types.Part.from_text(
-                    text=(
-                        "Answer concisely using account data only when relevant. "
-                        "You are a read-only portfolio assistant, not a financial adviser. "
-                        "Never claim to place or recommend a trade. User question: "
-                        + question
-                    )
-                )
-            ],
-        )
-    ]
-
-    for _ in range(5):
-        response = client.models.generate_content(
-            model=model,
-            contents=contents,
-            config=types.GenerateContentConfig(tools=tools, temperature=0.2),
-        )
-        candidate = response.candidates[0] if response.candidates else None
-        if candidate is None or candidate.content is None:
-            raise RuntimeError("Gemini returned an empty response.")
-
-        model_content = candidate.content
-        function_calls = [
-            part.function_call
-            for part in model_content.parts or []
-            if part.function_call is not None
-        ]
-        if not function_calls:
-            answer = (response.text or "").strip()
-            if not answer:
-                raise RuntimeError("Gemini returned an empty response.")
-            return answer
-
-        contents.append(model_content)
-        function_responses = []
-        for call in function_calls:
-            arguments = dict(call.args or {})
-            result = asyncio.run(portfolio.execute_read_tool(call.name, arguments))
-            function_responses.append(
-                types.Part.from_function_response(name=call.name, response=result)
-            )
-        contents.append(types.Content(role="user", parts=function_responses))
-
-    raise RuntimeError("Gemini exceeded the read-only tool-call limit.")
+        ) from exc

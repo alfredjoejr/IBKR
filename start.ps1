@@ -7,11 +7,19 @@ $venvPython = Join-Path $projectRoot '.venv\Scripts\python.exe'
 if (Test-Path $venvPython) {
     $pythonPath = $venvPython
 } else {
-    $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
+    $pythonCommand = Get-Command python3.12 -ErrorAction SilentlyContinue
     if (-not $pythonCommand) {
-        throw 'Python was not found. Install Python or create a project .venv first.'
+        $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
+    }
+    if (-not $pythonCommand) {
+        throw 'Python 3.12 was not found. Install Python 3.12 or create a project .venv first.'
     }
     $pythonPath = $pythonCommand.Source
+}
+
+& $pythonPath -c 'import fastapi, google.genai, langgraph'
+if ($LASTEXITCODE -ne 0) {
+    throw "Backend dependencies are missing for '$pythonPath'. Run python -m pip install -r backend\requirements.txt first."
 }
 
 $npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
