@@ -11,6 +11,10 @@ A read-only IBKR portfolio dashboard with a React frontend, Python API, and Gemi
 
 Open the Vite URL printed in the terminal. The Vite server proxies `/api` requests to `http://127.0.0.1:8000`.
 
+On Windows, run `.\start.ps1` to launch the API and frontend in separate PowerShell windows. Create and activate `.venv` and install the backend requirements first if needed.
+
+GitHub Actions runs frontend lint/build checks and backend tests on pushes to `main` and `glassfolio`, and on pull requests targeting `main`.
+
 ## Modes
 
 - `IBKR_MODE=demo` (default) uses clearly labeled sample account data and requires no broker connection.
