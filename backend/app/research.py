@@ -67,6 +67,22 @@ def _provider_source(symbol: str) -> str:
     return f"https://finnhub.io/quote/{symbol}"
 
 
+def _yahoo_candles(symbol: str) -> list[tuple[float, float, float]]:
+    import yfinance as yf
+
+    history = yf.Ticker(symbol).history(period="2mo", interval="1d")
+    if history is None or history.empty:
+        return []
+    candles: list[tuple[float, float, float]] = []
+    for index, row in history.iterrows():
+        ts = index.timestamp() if hasattr(index, "timestamp") else None
+        close = _finite_number(row.get("Close") if hasattr(row, "get") else None)
+        volume = _finite_number(row.get("Volume") if hasattr(row, "get") else None)
+        if ts is not None and close is not None and volume is not None:
+            candles.append((float(ts), float(close), float(volume)))
+    return candles
+
+
 class FinnhubResearchProvider:
     def __init__(self, client: httpx.AsyncClient, api_key: str) -> None:
         self.client = client
@@ -150,7 +166,7 @@ class FinnhubResearchProvider:
         now = datetime.now(timezone.utc)
         start = int((now - timedelta(days=45)).timestamp())
         end = int(now.timestamp())
-        quote, candles = await asyncio.gather(
+        quote_result, candles_result = await asyncio.gather(
             self._get("quote", symbol=symbol),
             self._get(
                 "stock/candle",
@@ -159,24 +175,46 @@ class FinnhubResearchProvider:
                 _from=start,
                 to=end,
             ),
+            return_exceptions=True,
         )
-        if not isinstance(quote, dict) or not isinstance(candles, dict):
-            raise ResearchProviderError("Finnhub returned invalid market data.")
-        if candles.get("s") not in {"ok", "no_data"}:
-            raise ResearchProviderError("Finnhub returned invalid historical market data.")
 
-        closes = candles.get("c", [])
-        volumes = candles.get("v", [])
-        timestamps = candles.get("t", [])
-        if not all(isinstance(values, list) for values in (closes, volumes, timestamps)):
-            raise ResearchProviderError("Finnhub returned malformed historical market data.")
-        valid_candles = [
-            (timestamp, close, volume)
-            for timestamp, close, volume in zip(timestamps, closes, volumes)
-            if _finite_number(timestamp) is not None
-            and _finite_number(close) is not None
-            and _finite_number(volume) is not None
-        ]
+        quote = quote_result if isinstance(quote_result, dict) else None
+        valid_candles: list[tuple[float, float, float]] = []
+
+        if isinstance(candles_result, dict) and candles_result.get("s") == "ok":
+            closes = candles_result.get("c", [])
+            volumes = candles_result.get("v", [])
+            timestamps = candles_result.get("t", [])
+            if all(isinstance(values, list) for values in (closes, volumes, timestamps)):
+                valid_candles = [
+                    (float(timestamp), float(close), float(volume))
+                    for timestamp, close, volume in zip(timestamps, closes, volumes)
+                    if _finite_number(timestamp) is not None
+                    and _finite_number(close) is not None
+                    and _finite_number(volume) is not None
+                ]
+        elif isinstance(candles_result, dict) and candles_result.get("s") not in {
+            "ok",
+            "no_data",
+        }:
+            if quote is None:
+                raise ResearchProviderError(
+                    "Finnhub returned invalid historical market data."
+                )
+
+        if not valid_candles:
+            try:
+                valid_candles = await asyncio.to_thread(_yahoo_candles, symbol)
+            except Exception:
+                valid_candles = []
+
+        if quote is None and not valid_candles:
+            if isinstance(quote_result, ResearchProviderError):
+                raise quote_result
+            if isinstance(candles_result, ResearchProviderError):
+                raise candles_result
+            raise ResearchProviderError("Market signals are unavailable for this symbol.")
+
         latest = valid_candles[-1] if valid_candles else None
         previous = valid_candles[-2] if len(valid_candles) > 1 else None
         prior_volumes = [item[2] for item in valid_candles[-21:-1]]
@@ -186,15 +224,24 @@ class FinnhubResearchProvider:
             else None
         )
         latest_volume = latest[2] if latest else None
-        quote_timestamp = _finite_number(quote.get("t"))
+
+        quote_timestamp = _finite_number(quote.get("t")) if quote else None
         observed_timestamp = (
             quote_timestamp
             if quote_timestamp is not None and quote_timestamp > 0
-            else None
+            else latest[0] if latest else None
         )
-        current_price = _finite_number(quote.get("c"))
+        current_price = _finite_number(quote.get("c")) if quote else None
         if current_price is None or current_price <= 0:
-            current_price = None
+            current_price = latest[1] if latest else None
+
+        change = _finite_number(quote.get("d")) if quote else None
+        change_pct = _finite_number(quote.get("dp")) if quote else None
+        if change is None and latest and previous and previous[1]:
+            change = latest[1] - previous[1]
+        if change_pct is None and change is not None and previous and previous[1]:
+            change_pct = (change / previous[1]) * 100
+
         daily_return = (
             (latest[1] / previous[1] - 1) * 100
             if latest and previous and previous[1]
@@ -208,16 +255,16 @@ class FinnhubResearchProvider:
         retrieved_at = _now_iso()
         return {
             "symbol": symbol,
-            "status": "available" if current_price else "no_data",
+            "status": "available" if current_price or latest else "no_data",
             "current_price": current_price,
-            "change": _finite_number(quote.get("d")),
-            "change_pct": _finite_number(quote.get("dp")),
+            "change": change,
+            "change_pct": change_pct,
             "latest_daily_return_pct": daily_return,
             "latest_volume_vs_20_day_average": volume_ratio,
             "observed_at": (
                 _utc_iso(observed_timestamp) if observed_timestamp is not None else None
             ),
-            "provider": "Finnhub",
+            "provider": "Finnhub" if quote is not None else "Yahoo Finance",
             "source_url": _provider_source(symbol),
             "retrieved_at": retrieved_at,
             "freshness": (
@@ -457,9 +504,11 @@ def _plan_symbols(client: genai.Client, question: str) -> list[str]:
     response = client.models.generate_content(
         model=os.getenv("GEMINI_MODEL_FAST", "gemini-3.5-flash-lite"),
         contents=(
-            "Identify the US-listed stock ticker symbols explicitly or unambiguously "
-            "requested for market research. Return an empty symbols array if the "
-            "company or ticker is ambiguous or no public company is specified. "
+            "Identify the public stock ticker symbols explicitly or unambiguously "
+            "requested for market research (include exchange suffixes like .L for "
+            "London stocks when applicable, e.g. AAPL, MSFT, HSBA.L, AZN.L). "
+            "Return an empty symbols array if the company or ticker is ambiguous "
+            "or no public company is specified. "
             f"Question: {question}"
         ),
         config=types.GenerateContentConfig(

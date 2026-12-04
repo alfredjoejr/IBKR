@@ -148,10 +148,18 @@ export async function getHistory(symbol: string) {
   return response.bars
 }
 
-export function askAssistant(question: string) {
+export type AssistantHistoryTurn = {
+  question: string
+  answer: string
+}
+
+export function askAssistant(
+  question: string,
+  history: AssistantHistoryTurn[] = [],
+) {
   return request<{ answer: string; model: string; route: string }>('/api/assistant', {
     method: 'POST',
-    body: JSON.stringify({ question }),
+    body: JSON.stringify({ question, history }),
   })
 }
 

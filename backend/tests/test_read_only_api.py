@@ -176,8 +176,109 @@ class PortfolioAndQuoteTests(unittest.TestCase):
         ]
         self.assertEqual(
             declarations,
-            ["get_account_summary", "get_positions", "get_historical_bars", "get_live_quote"],
+            [
+                "get_account_summary",
+                "get_positions",
+                "get_historical_bars",
+                "get_live_quote",
+                "get_company_news",
+                "get_analyst_ratings",
+                "get_company_fundamentals",
+                "get_upcoming_earnings",
+            ],
         )
+
+    def test_execute_read_tool_dispatches_research_tools(self) -> None:
+        mock_fundamentals = {
+            "symbol": "MSFT",
+            "name": "Microsoft Corporation",
+            "trailing_pe": 23.4,
+            "profit_margin_pct": 41.17,
+        }
+        mock_watchlist = [
+            {
+                "symbol": "MSFT",
+                "name": "Microsoft Corporation",
+                "currency": "USD",
+                "price": 450.0,
+                "consensus": "Buy",
+                "analyst_count": 58,
+                "ratings": {"strong_buy": 14, "buy": 41, "hold": 3, "sell": 0, "strong_sell": 0},
+                "price_target": {"mean": 630.0, "high": 722.0, "low": 500.0},
+                "upside_pct": 40.0,
+                "status": "available",
+            }
+        ]
+        with (
+            patch.dict(os.environ, {"IBKR_MODE": "paper", "FINNHUB_API_KEY": "finnhub-key"}),
+            patch("backend.app.main.get_company_fundamentals", return_value=mock_fundamentals),
+            patch("backend.app.main.get_watchlist", return_value=mock_watchlist),
+        ):
+            service = PortfolioService()
+            fund = asyncio.run(service.execute_read_tool("get_company_fundamentals", {"symbol": "MSFT"}))
+            ratings = asyncio.run(service.execute_read_tool("get_analyst_ratings", {"symbol": "MSFT"}))
+
+        self.assertEqual(fund["trailing_pe"], 23.4)
+        self.assertEqual(ratings["analyst_count"], 58)
+        self.assertEqual(ratings["consensus"], "Buy")
+
+    def test_agent_passes_conversation_history(self) -> None:
+        captured_contents: list[object] = []
+
+        class FakeModels:
+            def generate_content(self, **kwargs: object) -> SimpleNamespace:
+                if kwargs["model"] == "router-model":
+                    return SimpleNamespace(
+                        parsed=RouteDecision(route="fast"),
+                        text='{"route":"fast"}',
+                    )
+                captured_contents.extend(kwargs["contents"])
+                return SimpleNamespace(
+                    candidates=[
+                        SimpleNamespace(
+                            content=types.Content(
+                                role="model",
+                                parts=[types.Part.from_text(text="MSFT P/E is 23.4.")],
+                            )
+                        )
+                    ],
+                    text="MSFT P/E is 23.4.",
+                )
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.models = FakeModels()
+
+            def __enter__(self) -> "FakeClient":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+        settings = ModelSettings(
+            router="router-model",
+            fast="fast-model",
+            balanced="balanced-model",
+            reasoning="reasoning-model",
+            deep="deep-model",
+        )
+        with (
+            patch.dict(os.environ, {"IBKR_MODE": "paper"}),
+            patch.object(genai, "Client", return_value=FakeClient()),
+        ):
+            result = run_agent(
+                "test-key",
+                "What is its P/E?",
+                PortfolioService(),
+                settings=settings,
+                history=[{"question": "Price of MSFT?", "answer": "MSFT is $450 USD."}],
+            )
+
+        self.assertEqual(result["answer"], "MSFT P/E is 23.4.")
+        self.assertEqual(len(captured_contents), 3)
+        self.assertEqual(captured_contents[0].parts[0].text, "Price of MSFT?")
+        self.assertEqual(captured_contents[1].parts[0].text, "MSFT is $450 USD.")
+        self.assertEqual(captured_contents[2].parts[0].text, "What is its P/E?")
 
     def test_agent_routes_deep_questions_to_deep_model(self) -> None:
         class FakeModels:
@@ -478,6 +579,32 @@ class FinnhubResearchProviderTests(unittest.TestCase):
         result = asyncio.run(run())
         self.assertEqual(result["status"], "available")
         self.assertEqual(result["latest_volume_vs_20_day_average"], 2)
+        self.assertAlmostEqual(result["latest_daily_return_pct"], 1 / 119 * 100)
+
+    def test_market_signals_falls_back_to_yahoo_when_candles_403(self) -> None:
+        now = int(time.time())
+        yahoo_candles = [
+            (float(now - (21 - idx) * 86400), float(100 + idx), float(100 if idx < 20 else 250))
+            for idx in range(21)
+        ]
+
+        async def run() -> dict[str, object]:
+            def handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/quote"):
+                    return httpx.Response(200, json={"c": 120, "d": 1, "dp": 0.84, "t": now})
+                return httpx.Response(403, json={"error": "You don't have access to this resource."})
+
+            with patch("backend.app.research._yahoo_candles", return_value=yahoo_candles):
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler)
+                ) as client:
+                    provider = FinnhubResearchProvider(client, "test-key")
+                    return await provider.market_signals("AAPL")
+
+        result = asyncio.run(run())
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["current_price"], 120)
+        self.assertEqual(result["latest_volume_vs_20_day_average"], 2.5)
         self.assertAlmostEqual(result["latest_daily_return_pct"], 1 / 119 * 100)
 
     def test_analyst_trends_and_earnings_catalysts_include_source_metadata(self) -> None:

@@ -91,13 +91,16 @@ function App() {
     const prompt = question.trim()
     if (!prompt || asking) return
 
+    const completedHistory = assistantTurns.filter(
+      (turn): turn is { question: string; answer: string } => Boolean(turn.answer),
+    )
     const turnIndex = assistantTurns.length
     setAssistantTurns((turns) => [...turns, { question: prompt }])
     setQuestion('')
     setAsking(true)
     setAssistantError('')
     try {
-      const response = await askAssistant(prompt)
+      const response = await askAssistant(prompt, completedHistory)
       setAssistantTurns((turns) =>
         turns.map((turn, index) =>
           index === turnIndex ? { ...turn, answer: response.answer } : turn,
@@ -272,10 +275,11 @@ function App() {
               >
                 {assistantTurns.length === 0 ? (
                   <div className="assistant-empty-state">
-                    <strong>What would you like to know?</strong>
+                    <strong>What would you like to research?</strong>
                     <p>
-                      Ask for real-time stock quotes, or ask about your account
-                      summary, holdings, and market history.
+                      Ask to research any stock (quotes, fundamentals, analyst
+                      ratings &amp; targets, news, earnings) or ask about your
+                      portfolio.
                     </p>
                   </div>
                 ) : (
@@ -308,8 +312,8 @@ function App() {
               </div>
               <form className="prompt-form" onSubmit={submitQuestion}>
                 <input
-                  aria-label="Ask about your portfolio"
-                  placeholder="Ask about your account or holdings..."
+                  aria-label="Ask about stocks or your portfolio"
+                  placeholder="Research a stock (e.g. MSFT, HSBA.L) or ask about your portfolio..."
                   value={question}
                   onChange={(event) => setQuestion(event.target.value)}
                 />

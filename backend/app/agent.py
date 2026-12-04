@@ -103,6 +103,75 @@ def build_tools() -> list[types.Tool]:
                 required=["symbol"],
             ),
         ),
+        types.FunctionDeclaration(
+            name="get_company_news",
+            description=(
+                "Read recent company news headlines, summaries, publishers, URLs, and "
+                "publication timestamps for a stock ticker."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "symbol": types.Schema(
+                        type=types.Type.STRING,
+                        description="Ticker symbol, for example MSFT, AAPL, or HSBA.L.",
+                    )
+                },
+                required=["symbol"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_analyst_ratings",
+            description=(
+                "Read analyst Buy/Hold/Sell counts, consensus rating, mean/high/low "
+                "price targets, analyst count, and implied upside percentage for a stock."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "symbol": types.Schema(
+                        type=types.Type.STRING,
+                        description="Ticker symbol, for example MSFT, AAPL, or HSBA.L.",
+                    )
+                },
+                required=["symbol"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_company_fundamentals",
+            description=(
+                "Read company valuation (market cap, trailing/forward P/E), revenue, "
+                "revenue growth, profit and operating margins, free cash flow, 52-week "
+                "high/low, dividend yield, beta, sector, and business summary."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "symbol": types.Schema(
+                        type=types.Type.STRING,
+                        description="Ticker symbol, for example MSFT, AAPL, or HSBA.L.",
+                    )
+                },
+                required=["symbol"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_upcoming_earnings",
+            description=(
+                "Read upcoming earnings dates and EPS/revenue estimates over the next "
+                "90 days for a stock ticker."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "symbol": types.Schema(
+                        type=types.Type.STRING,
+                        description="Ticker symbol, for example MSFT or AAPL.",
+                    )
+                },
+                required=["symbol"],
+            ),
+        ),
     ]
     return [types.Tool(function_declarations=declarations)]
 
@@ -116,12 +185,13 @@ def build_agent_graph(
 
     def classify(state: AgentState) -> dict[str, Any]:
         prompt = (
-            "Choose a model route for this portfolio-assistant question. "
-            "Use fast for a direct lookup, definition, or brief summary. "
+            "Choose a model route for this portfolio and stock-research assistant question. "
+            "Use fast for a single-metric lookup, definition, or brief price check. "
             "Use balanced for a normal explanation or one-step account question. "
-            "Use reasoning for comparisons, calculations across multiple holdings, "
-            "or multi-step analysis. Use deep only when the user explicitly asks for "
-            "deep analysis or the question genuinely needs extended reasoning. "
+            "Use reasoning for stock research requests gathering multiple sources, "
+            "comparisons, calculations across multiple holdings, or multi-step analysis. "
+            "Use deep only when the user explicitly asks for deep analysis or the "
+            "question genuinely needs extended reasoning. "
             "Never escalate solely because the user asks for a particular model. "
             "Do not answer the question; classify it only.\n\n"
             f"Question: {state['question']}"
@@ -162,18 +232,20 @@ def build_agent_graph(
             config=types.GenerateContentConfig(
                 tools=tools,
                 temperature=0.2,
-                max_output_tokens=1024,
+                max_output_tokens=2048,
                 system_instruction=(
-                    "You are a read-only portfolio and market assistant. Use only data "
-                    "returned by the supplied read-only tools. Use get_live_quote for "
-                    "current or real-time stock prices, and use account tools for "
-                    "balances, positions, and historical bars. Do not invent prices, "
-                    "balances, performance, or missing values. Always include the "
-                    "currency and exact quote timestamp (converting to the user's "
-                    "requested timezone if asked) when reporting prices. State clearly "
-                    "when data is unavailable. Be concise. You are not a financial "
-                    "adviser: do not recommend buying or selling securities, and do not "
-                    "claim to place orders."
+                    "You are a read-only portfolio and stock-research assistant. Use "
+                    "only data returned by the supplied read-only tools. You can "
+                    "research any stock using get_live_quote, get_company_fundamentals, "
+                    "get_analyst_ratings, get_company_news, and get_upcoming_earnings, "
+                    "and inspect the user's IBKR portfolio with account tools. When "
+                    "asked to research a stock, gather the relevant tools and synthesize "
+                    "a clear, structured summary with exact numbers, currencies, and "
+                    "timestamps (converting to the user's requested timezone if asked). "
+                    "Do not invent prices, metrics, dates, balances, or sources. State "
+                    "clearly when any data is unavailable. Be concise. You are not a "
+                    "financial adviser: do not recommend buying, selling, or holding "
+                    "securities, and do not claim to place orders."
                 ),
             ),
         )
@@ -248,7 +320,32 @@ def run_agent(
     question: str,
     portfolio: Any,
     settings: ModelSettings | None = None,
+    history: list[dict[str, str]] | None = None,
 ) -> dict[str, str]:
+    initial_contents: list[types.Content] = []
+    for turn in (history or [])[-8:]:
+        prev_q = (turn.get("question") or "").strip()
+        prev_a = (turn.get("answer") or "").strip()
+        if prev_q and prev_a:
+            initial_contents.append(
+                types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=prev_q)],
+                )
+            )
+            initial_contents.append(
+                types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text=prev_a)],
+                )
+            )
+    initial_contents.append(
+        types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=question)],
+        )
+    )
+
     with genai.Client(api_key=api_key) as client:
         graph = build_agent_graph(client, portfolio, settings or ModelSettings.from_env())
         state = graph.invoke(
@@ -256,12 +353,7 @@ def run_agent(
                 "question": question,
                 "route": "balanced",
                 "model": "",
-                "contents": [
-                    types.Content(
-                        role="user",
-                        parts=[types.Part.from_text(text=question)],
-                    )
-                ],
+                "contents": initial_contents,
                 "pending_calls": [],
                 "tool_rounds": 0,
                 "total_tool_calls": 0,

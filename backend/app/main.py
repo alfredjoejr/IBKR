@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,16 +16,22 @@ from pydantic import BaseModel, Field, field_validator
 
 from .agent import run_agent
 from .providers import BrokerError, IBKRPaperBroker, fetch_finnhub_quote
-from .research import MAX_SYMBOLS, run_research
-from .watchlist import get_watchlist, search_symbols
+from .research import MAX_SYMBOLS, FinnhubResearchProvider, ResearchProviderError, run_research
+from .watchlist import get_company_fundamentals, get_watchlist, search_symbols
 
 WATCHLIST_SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")
 
 load_dotenv()
 
 
+class AssistantHistoryTurn(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+    answer: str = Field(min_length=1, max_length=8000)
+
+
 class AssistantRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
+    history: list[AssistantHistoryTurn] = Field(default_factory=list, max_length=12)
 
     @field_validator("question")
     @classmethod
@@ -121,9 +128,57 @@ class PortfolioService:
             return {"symbol": symbol.upper(), "bars": await self.broker.get_history(symbol)}
         if name == "get_live_quote":
             symbol = arguments.get("symbol", "")
-            if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,10}", symbol):
+            if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,12}", symbol):
                 raise ValueError("Provide a valid ticker symbol.")
             return await fetch_finnhub_quote(symbol, self.finnhub_api_key)
+        if name == "get_company_fundamentals":
+            symbol = arguments.get("symbol", "")
+            if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,12}", symbol):
+                raise ValueError("Provide a valid ticker symbol.")
+            return await get_company_fundamentals(symbol)
+        if name == "get_analyst_ratings":
+            symbol = arguments.get("symbol", "")
+            if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,12}", symbol):
+                raise ValueError("Provide a valid ticker symbol.")
+            items = await get_watchlist([symbol.strip().upper()], self.finnhub_api_key)
+            if not items:
+                return {"symbol": symbol.strip().upper(), "status": "unavailable"}
+            item = items[0]
+            return {
+                "symbol": item["symbol"],
+                "name": item.get("name"),
+                "currency": item.get("currency"),
+                "price": item.get("price"),
+                "consensus": item.get("consensus"),
+                "analyst_count": item.get("analyst_count"),
+                "ratings": item.get("ratings"),
+                "price_target": item.get("price_target"),
+                "upside_pct": item.get("upside_pct"),
+                "status": item.get("status"),
+            }
+        if name in {"get_company_news", "get_upcoming_earnings"}:
+            symbol = arguments.get("symbol", "")
+            if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,12}", symbol):
+                raise ValueError("Provide a valid ticker symbol.")
+            normalized = symbol.strip().upper()
+            if not self.finnhub_api_key:
+                return {
+                    "symbol": normalized,
+                    "status": "unavailable",
+                    "error": "FINNHUB_API_KEY is not configured.",
+                }
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                provider = FinnhubResearchProvider(client, self.finnhub_api_key)
+                try:
+                    if name == "get_company_news":
+                        return await provider.news(normalized)
+                    return await provider.upcoming_catalysts(normalized)
+                except ResearchProviderError as exc:
+                    return {
+                        "symbol": normalized,
+                        "status": "unavailable",
+                        "error": str(exc),
+                    }
         raise ValueError("The requested tool is not available.")
 
 
@@ -255,6 +310,8 @@ async def assistant(request: AssistantRequest) -> dict[str, str]:
             api_key,
             request.question,
             portfolio,
+            None,
+            [turn.model_dump() for turn in request.history],
         )
     except BrokerError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

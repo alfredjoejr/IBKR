@@ -516,6 +516,53 @@ async def get_watchlist(symbols: list[str], finnhub_key: str) -> list[dict[str, 
     return [cached_items[symbol] for symbol in symbols]
 
 
+def _yahoo_fundamentals(symbol: str) -> dict[str, Any]:
+    import yfinance as yf
+
+    info = dict(yf.Ticker(symbol).info or {})
+    raw_name = info.get("longName") or info.get("shortName")
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+
+    rev_growth = finite_number(info.get("revenueGrowth"))
+    profit_margin = finite_number(info.get("profitMargins"))
+    operating_margin = finite_number(info.get("operatingMargins"))
+    summary = info.get("longBusinessSummary")
+
+    return {
+        "symbol": symbol,
+        "name": name,
+        "sector": info.get("sector") if isinstance(info.get("sector"), str) else None,
+        "industry": info.get("industry") if isinstance(info.get("industry"), str) else None,
+        "currency": info.get("currency") if isinstance(info.get("currency"), str) else None,
+        "market_cap": finite_number(info.get("marketCap")),
+        "trailing_pe": finite_number(info.get("trailingPE")),
+        "forward_pe": finite_number(info.get("forwardPE")),
+        "total_revenue": finite_number(info.get("totalRevenue")),
+        "revenue_growth_pct": round(rev_growth * 100, 2) if rev_growth is not None else None,
+        "profit_margin_pct": round(profit_margin * 100, 2) if profit_margin is not None else None,
+        "operating_margin_pct": round(operating_margin * 100, 2) if operating_margin is not None else None,
+        "free_cash_flow": finite_number(info.get("freeCashflow")),
+        "fifty_two_week_high": finite_number(info.get("fiftyTwoWeekHigh")),
+        "fifty_two_week_low": finite_number(info.get("fiftyTwoWeekLow")),
+        "dividend_yield_pct": finite_number(info.get("dividendYield")),
+        "beta": finite_number(info.get("beta")),
+        "business_summary": summary.strip()[:400] if isinstance(summary, str) and summary.strip() else None,
+    }
+
+
+async def get_company_fundamentals(symbol: str) -> dict[str, Any]:
+    normalized = symbol.strip().upper()
+    cache_key = f"fundamentals:{normalized}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        data = await asyncio.to_thread(_yahoo_fundamentals, normalized)
+    except Exception as exc:
+        raise BrokerError(f"Could not load fundamentals for {normalized}.") from exc
+    return _cache_set(cache_key, data, METADATA_TTL_SECONDS)
+
+
 async def search_symbols(q: str, finnhub_key: str) -> list[dict[str, Any]]:
     if not finnhub_key:
         raise BrokerError(
