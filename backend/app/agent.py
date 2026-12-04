@@ -73,7 +73,10 @@ def build_tools() -> list[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="get_historical_bars",
-            description="Read approximately one month of daily historical bars for a stock ticker.",
+            description=(
+                "Read approximately one month of daily historical bars from the "
+                "connected paper account. Bars are unavailable in demo mode."
+            ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
@@ -83,6 +86,24 @@ def build_tools() -> list[types.Tool]:
                     )
                 },
                 required=["symbol"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_live_market_research",
+            description=(
+                "Use the configured Finnhub research provider for sourced live quotes, "
+                "news, analyst trends, and upcoming earnings catalysts. Use this for "
+                "live market questions, not demo portfolio prices."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "question": types.Schema(
+                        type=types.Type.STRING,
+                        description="The user's market research question.",
+                    )
+                },
+                required=["question"],
             ),
         ),
     ]
@@ -138,6 +159,24 @@ def build_agent_graph(
         }
 
     def generate(state: AgentState) -> dict[str, Any]:
+        data_mode = getattr(portfolio, "mode", "unknown")
+        if data_mode == "demo":
+            mode_guidance = (
+                "The portfolio is in DEMO mode. Every account, position, and price value "
+                "from its tools is simulated sample data, not a live or current market fact. "
+                "Demo position market prices and values are omitted from the assistant's "
+                "tools. Never use a demo value to answer a quote or current-price request. "
+                "Historical bars are unavailable in demo mode. For live quotes, news, analyst "
+                "ratings, or catalysts, use get_live_market_research. If it reports "
+                "unavailable or no data, say so; do not invent or infer results."
+            )
+        else:
+            mode_guidance = (
+                "The portfolio is connected to an IBKR paper account. Treat broker position "
+                "prices as account data, not as a timestamped live quote. For live quotes, "
+                "news, ratings, or catalysts, use get_live_market_research and clearly "
+                "report unavailable or no-data results."
+            )
         response = client.models.generate_content(
             model=state["model"],
             contents=state["contents"],
@@ -150,8 +189,14 @@ def build_agent_graph(
                     "returned by the supplied read-only tools. Do not invent prices, "
                     "balances, performance, or missing values. State when data is "
                     "unavailable and include its currency and timeframe when relevant. "
-                    "Be concise. You are not a financial adviser: do not recommend "
-                    "buying or selling securities, and do not claim to place orders."
+                    "Be concise: summarize historical periods with the date range and "
+                    "overall movement instead of listing every bar, unless exact bars "
+                    "are explicitly requested. If giving exact bars, label their source "
+                    "and data mode. For live research, cite the provider and mention "
+                    "stale or unavailable sections. "
+                    f"{mode_guidance} "
+                    "You are not a financial adviser: do not recommend buying or selling "
+                    "securities, and do not claim to place orders."
                 ),
             ),
         )

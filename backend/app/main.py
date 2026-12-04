@@ -84,15 +84,98 @@ class PortfolioService:
 
     async def execute_read_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "get_account_summary":
-            return await self.broker.get_account_summary()
+            return self._with_provenance(await self.broker.get_account_summary())
         if name == "get_positions":
-            return {"positions": await self.broker.get_positions()}
+            positions = await self.broker.get_positions()
+            if self.mode == "demo":
+                simulated_market_fields = {
+                    "market_price",
+                    "market_value",
+                    "unrealized_pnl",
+                    "change_pct",
+                }
+                positions = [
+                    {
+                        key: value
+                        for key, value in position.items()
+                        if key not in simulated_market_fields
+                    }
+                    for position in positions
+                ]
+            return self._with_provenance({"positions": positions})
         if name == "get_historical_bars":
             symbol = arguments.get("symbol", "")
             if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z0-9.]{1,10}", symbol):
                 raise ValueError("Provide a valid ticker symbol.")
-            return {"symbol": symbol.upper(), "bars": await self.broker.get_history(symbol)}
+            if self.mode == "demo":
+                return {
+                    "symbol": symbol.upper(),
+                    "status": "unavailable",
+                    "message": "Historical market data is unavailable in demo mode.",
+                    **self._provenance(),
+                }
+            return self._with_provenance(
+                {
+                    "symbol": symbol.upper(),
+                    "bars": await self.broker.get_history(symbol),
+                }
+            )
+        if name == "get_live_market_research":
+            question = arguments.get("question", "")
+            if not isinstance(question, str) or not question.strip():
+                raise ValueError("Provide a market research question.")
+            google_api_key = os.getenv("GOOGLE_API_KEY", "").strip()
+            finnhub_api_key = os.getenv("FINNHUB_API_KEY", "").strip()
+            if not google_api_key or not finnhub_api_key:
+                missing = [
+                    name
+                    for name, value in (
+                        ("GOOGLE_API_KEY", google_api_key),
+                        ("FINNHUB_API_KEY", finnhub_api_key),
+                    )
+                    if not value
+                ]
+                return {
+                    "status": "unavailable",
+                    "message": (
+                        "Live market research is not configured; missing "
+                        + " and ".join(missing)
+                        + "."
+                    ),
+                    "data_provenance": "No live market data retrieved.",
+                }
+            research = await run_research(
+                google_api_key,
+                finnhub_api_key,
+                question.strip(),
+            )
+            has_available_data = any(
+                item.get("status") == "available"
+                for section in research["sections"].values()
+                for item in section
+            )
+            return {
+                "status": "available" if has_available_data else "unavailable",
+                "data_provenance": "Live research from Finnhub; see per-section sources and freshness.",
+                "summary": research["summary"],
+                "symbols": research["symbols"],
+                "sections": research["sections"],
+            }
         raise ValueError("The requested tool is not available.")
+
+    def _provenance(self) -> dict[str, str]:
+        if self.mode == "demo":
+            return {
+                "data_mode": "demo",
+                "data_provenance": "Simulated demo portfolio data; not live market data.",
+            }
+        return {
+            "data_mode": "paper",
+            "data_provenance": "IBKR paper account data.",
+        }
+
+    def _with_provenance(self, data: dict[str, Any]) -> dict[str, Any]:
+        return {**data, **self._provenance()}
 
 
 @asynccontextmanager

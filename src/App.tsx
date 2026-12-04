@@ -422,9 +422,9 @@ function App() {
                   <div className="assistant-empty-state">
                     <strong>What would you like to know?</strong>
                     <p>
-                      Ask about your account summary, holdings, or market
-                      history. Answers use your account data, not live market
-                      research.
+                      Ask about your account or holdings. Demo values are
+                      simulated and historical bars are unavailable; live
+                      research uses sourced provider data when configured.
                     </p>
                   </div>
                 ) : (

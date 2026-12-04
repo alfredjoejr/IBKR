@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 
@@ -86,25 +85,7 @@ class DemoBroker:
         return [position.copy() for position in self._positions]
 
     async def get_history(self, symbol: str) -> list[dict[str, Any]]:
-        normalized = symbol.upper()
-        position = next(
-            (item for item in self._positions if item["symbol"] == normalized),
-            None,
-        )
-        base = position["market_price"] if position else 600.0
-        now = datetime.now(timezone.utc)
-        bars = []
-        for index in range(22):
-            wave = ((index * 17 + len(normalized) * 11) % 17 - 8) * 0.005
-            trend = index * 0.004
-            factor = 1 if index == 21 else 0.91 + trend + wave
-            bars.append(
-                {
-                    "date": (now - timedelta(days=(21 - index) * 1.4)).strftime("%b %d"),
-                    "value": round(base * factor, 2),
-                }
-            )
-        return bars
+        return []
 
 
 class IBKRPaperBroker:
