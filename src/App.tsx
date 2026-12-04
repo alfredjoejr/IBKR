@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
   ArrowDownRight,
@@ -28,6 +28,7 @@ import {
 } from './api'
 
 type View = 'overview' | 'holdings' | 'assistant' | 'research'
+type AssistantTurn = { question: string; answer?: string }
 
 const currency = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -130,11 +131,11 @@ function App() {
   const [error, setError] = useState('')
   const [selectedSymbol, setSelectedSymbol] = useState('')
   const [question, setQuestion] = useState('')
-  const [answer, setAnswer] = useState('')
-  const [assistantModel, setAssistantModel] = useState('')
+  const [assistantTurns, setAssistantTurns] = useState<AssistantTurn[]>([])
   const [assistantError, setAssistantError] = useState('')
   const [asking, setAsking] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
+  const transcriptRef = useRef<HTMLDivElement>(null)
   const historyChangePct =
     history.length > 1
       ? ((history[history.length - 1].value - history[0].value) /
@@ -205,14 +206,18 @@ function App() {
     const prompt = question.trim()
     if (!prompt || asking) return
 
+    const turnIndex = assistantTurns.length
+    setAssistantTurns((turns) => [...turns, { question: prompt }])
+    setQuestion('')
     setAsking(true)
     setAssistantError('')
-    setAnswer('')
     try {
       const response = await askAssistant(prompt)
-      setAnswer(response.answer)
-      setAssistantModel(response.model)
-      setQuestion('')
+      setAssistantTurns((turns) =>
+        turns.map((turn, index) =>
+          index === turnIndex ? { ...turn, answer: response.answer } : turn,
+        ),
+      )
     } catch (requestError) {
       setAssistantError(
         requestError instanceof Error
@@ -223,6 +228,11 @@ function App() {
       setAsking(false)
     }
   }
+
+  useEffect(() => {
+    const transcript = transcriptRef.current
+    if (transcript) transcript.scrollTop = transcript.scrollHeight
+  }, [assistantTurns, asking, assistantError])
 
   const navItems: { id: View; label: string; icon: typeof LayoutDashboard }[] = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -241,7 +251,7 @@ function App() {
           : 'Market research'
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${view === 'assistant' ? 'assistant-shell' : ''}`}>
       <aside className="sidebar glass-panel">
         <a className="brand" href="#" aria-label="Glassfolio home">
           <span className="brand-mark">
@@ -273,7 +283,6 @@ function App() {
             >
               <Icon size={17} strokeWidth={1.8} />
               <span>{label}</span>
-              {id === 'assistant' && <span className="nav-new">AI</span>}
             </button>
           ))}
         </nav>
@@ -328,7 +337,7 @@ function App() {
                       ? 'Connecting'
                       : 'Unavailable'}
             </div>
-            {view !== 'research' && (
+            {view !== 'research' && view !== 'assistant' && (
               <button
                 className="icon-button refresh-button"
                 onClick={() => void loadDashboard()}
@@ -364,19 +373,21 @@ function App() {
 
           <section className="page-heading">
             <div>
-              <div className="eyebrow">
-                {view === 'research' ? 'MARKET CONTEXT' : 'YOUR ACCOUNT'}
-              </div>
+              {view !== 'assistant' && (
+                <div className="eyebrow">
+                  {view === 'research' ? 'MARKET CONTEXT' : 'YOUR ACCOUNT'}
+                </div>
+              )}
               <h1>{title}</h1>
               <p>
                 {view === 'research'
                   ? 'A prompt-first workspace for sourced, timestamped market context.'
                   : view === 'assistant'
-                    ? 'Explore your portfolio with Gemini.'
+                    ? 'Ask about your portfolio data.'
                     : 'A clear view of your investments.'}
               </p>
             </div>
-            {view !== 'research' && (
+            {view !== 'research' && view !== 'assistant' && (
               <div className="heading-actions">
                 <button
                   className="button button-quiet"
@@ -402,54 +413,54 @@ function App() {
             <MarketResearch />
           ) : view === 'assistant' ? (
             <section className="assistant-layout glass-panel">
-              <div className="assistant-intro">
-                <div className="assistant-icon">
-                  <Bot size={21} />
-                </div>
-                <div>
-                  <h2>Ask about your portfolio</h2>
-                  <p>
-                    Gemini can read your account summary, holdings, and market
-                    history. It cannot place trades.
-                  </p>
-                </div>
-              </div>
-              <div className="suggestion-row">
-                {[
-                  'Summarize my portfolio',
-                  'Which holding has the largest value?',
-                  'Show my account summary',
-                ].map((suggestion) => (
-                  <button
-                    type="button"
-                    key={suggestion}
-                    className="suggestion-chip"
-                    onClick={() => setQuestion(suggestion)}
-                  >
-                    {suggestion}
-                  </button>
-                ))}
-              </div>
-              {answer && (
-                <div className="assistant-answer">
-                  <span className="assistant-answer-icon">
-                    <Bot size={16} />
-                  </span>
-                  <div className="assistant-answer-content">
-                    <span className="model-badge">{assistantModel}</span>
-                    <p>{answer}</p>
+              <div
+                className="assistant-transcript"
+                ref={transcriptRef}
+                aria-live="polite"
+                aria-label="Conversation"
+                role="log"
+              >
+                {assistantTurns.length === 0 ? (
+                  <div className="assistant-empty-state">
+                    <strong>What would you like to know?</strong>
+                    <p>
+                      Ask about your account summary, holdings, or market
+                      history. Answers use your account data, not live market
+                      research.
+                    </p>
                   </div>
-                </div>
-              )}
-              {assistantError && (
-                <div className="inline-error" role="alert">
-                  {assistantError}
-                </div>
-              )}
+                ) : (
+                  assistantTurns.map((turn, index) => (
+                    <article className="assistant-turn" key={index}>
+                      <div className="chat-message user-message">
+                        <span className="chat-role">You</span>
+                        <p>{turn.question}</p>
+                      </div>
+                      {turn.answer && (
+                        <div className="chat-message assistant-message">
+                          <span className="chat-role">Assistant</span>
+                          <p>{turn.answer}</p>
+                        </div>
+                      )}
+                      {asking && index === assistantTurns.length - 1 && (
+                        <div className="assistant-pending" aria-label="Thinking">
+                          <LoaderCircle size={15} className="spinning" />
+                          <span>Thinking…</span>
+                        </div>
+                      )}
+                    </article>
+                  ))
+                )}
+                {assistantError && (
+                  <div className="inline-error" role="alert">
+                    {assistantError}
+                  </div>
+                )}
+              </div>
               <form className="prompt-form" onSubmit={submitQuestion}>
                 <input
-                  aria-label="Ask Gemini about your portfolio"
-                  placeholder="Ask anything about your account..."
+                  aria-label="Ask about your portfolio"
+                  placeholder="Ask about your account or holdings..."
                   value={question}
                   onChange={(event) => setQuestion(event.target.value)}
                 />
@@ -667,7 +678,7 @@ function App() {
                       <Bot size={19} />
                     </span>
                     <span>
-                      <strong>Ask Gemini</strong>
+                      <strong>Ask assistant</strong>
                       <small>Get insights from your account data</small>
                     </span>
                     <ArrowUpRight size={17} />
