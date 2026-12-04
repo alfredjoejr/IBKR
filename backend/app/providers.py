@@ -66,11 +66,12 @@ async def fetch_finnhub_quote(
         raise BrokerError(f"No live quote data available from Finnhub for {normalized}.")
 
     timestamp = finite_number(payload.get("t"))
-    observed_at = (
-        datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
-        if timestamp is not None and timestamp > 0
-        else None
-    )
+    observed_at = None
+    if timestamp is not None and timestamp > 0:
+        try:
+            observed_at = datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            observed_at = None
 
     return {
         "symbol": normalized,

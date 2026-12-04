@@ -33,6 +33,47 @@ export type DashboardData = {
   equity_curve: HistoryPoint[]
 }
 
+export type PaperBotSettings = {
+  budget: number
+  poll_interval_seconds: number
+  cache_ttl_seconds: number
+  trend_window: number
+}
+
+export type PaperBotStatus = {
+  state:
+    | 'stopped'
+    | 'starting'
+    | 'running'
+    | 'paused'
+    | 'degraded'
+    | 'stopping'
+    | 'stopping_unknown'
+    | 'unknown'
+  symbol: 'MSFT'
+  budget: string
+  poll_interval_seconds: number
+  cache_ttl_seconds: number
+  trend_window: number
+  started_at: string | null
+  updated_at: string
+  last_evaluation_at: string | null
+  last_quote_observed_at: string | null
+  quote_provider: string
+  last_error: string | null
+  metrics: {
+    evaluations: number
+    fresh_quotes: number
+    quote_errors: number
+    manual_position_blocks: number
+    order_attempts: number
+    order_errors: number
+    last_latency_ms: number | null
+  }
+  persistence_status: string
+  activity: { at: string; event: string }[]
+}
+
 export type ResearchBrief = {
   question: string
   symbols: string[]
@@ -152,6 +193,100 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function getDashboard() {
   return request<DashboardData>('/api/dashboard')
+}
+
+export function getPaperBotStatus() {
+  return request<PaperBotStatus>('/api/bot/status')
+}
+
+export function startPaperBot(settings: PaperBotSettings) {
+  return request<PaperBotStatus>('/api/bot/start', {
+    method: 'POST',
+    body: JSON.stringify(settings),
+  })
+}
+
+export function stopPaperBot() {
+  return request<PaperBotStatus>('/api/bot/stop', { method: 'POST' })
+}
+
+export async function streamPaperBotStatus(
+  signal: AbortSignal,
+  onStatus: (status: PaperBotStatus) => void,
+  onConnection: (connected: boolean) => void,
+) {
+  let retryDelay = 1000
+
+  while (!signal.aborted) {
+    try {
+      const session = supabase ? (await supabase.auth.getSession()).data.session : null
+      const token = session?.access_token
+      const response = await fetch('/api/bot/events', {
+        headers: {
+          Accept: 'text/event-stream',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        signal,
+      })
+      if (!response.ok || !response.body) {
+        if (response.status === 401 && supabase) {
+          await supabase.auth.signOut()
+        }
+        const payload = (await response.json().catch(() => null)) as
+          | { detail?: string }
+          | null
+        throw new Error(payload?.detail ?? `Status stream failed (${response.status}).`)
+      }
+
+      onConnection(true)
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+
+      while (!signal.aborted) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        let boundary = buffer.indexOf('\n')
+        while (boundary >= 0) {
+          const line = buffer.slice(0, boundary).replace(/\r$/, '')
+          buffer = buffer.slice(boundary + 1)
+          if (line.startsWith('data:')) {
+            try {
+              const status = JSON.parse(line.slice(5).trim()) as PaperBotStatus
+              retryDelay = 1000
+              onStatus(status)
+            } catch {
+              // Ignore malformed stream frames; the next heartbeat/reconnect recovers state.
+            }
+          }
+          boundary = buffer.indexOf('\n')
+        }
+      }
+      if (!signal.aborted) throw new Error('Status stream ended.')
+    } catch (error) {
+      if (signal.aborted) return
+      onConnection(false)
+      if (error instanceof Error && error.name === 'AbortError') return
+      if (signal.aborted) return
+      await new Promise<void>((resolve) => {
+        let timer = 0
+        const finish = () => {
+          window.clearTimeout(timer)
+          signal.removeEventListener('abort', finish)
+          resolve()
+        }
+        timer = window.setTimeout(finish, retryDelay)
+        signal.addEventListener(
+          'abort',
+          finish,
+          { once: true },
+        )
+        if (signal.aborted) finish()
+      })
+      retryDelay = Math.min(retryDelay * 2, 30_000)
+    }
+  }
 }
 
 export async function getHistory(symbol: string) {

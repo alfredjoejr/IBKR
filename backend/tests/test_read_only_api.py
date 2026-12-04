@@ -70,6 +70,19 @@ class PortfolioAndQuoteTests(unittest.TestCase):
         with self.assertRaises(BrokerError):
             asyncio.run(fetch_finnhub_quote("MSFT", ""))
 
+    def test_fetch_finnhub_quote_rejects_unrepresentable_source_timestamp(self) -> None:
+        async def run() -> dict[str, object]:
+            def handler(_: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, json={"c": 451.82, "t": 1e20})
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                return await fetch_finnhub_quote("MSFT", "finnhub-key", client=client)
+
+        quote = asyncio.run(run())
+        self.assertIsNone(quote["observed_at"])
+
     def test_tool_dispatch_rejects_order_tools_and_invalid_symbols(self) -> None:
         with patch.dict(os.environ, {"IBKR_MODE": "paper"}):
             service = PortfolioService()
@@ -1124,6 +1137,10 @@ class AuthSecurityTests(unittest.TestCase):
                 client.get("/api/market/AAPL/history"),
                 client.post("/api/assistant", json={"question": "Price of AAPL?"}),
                 client.post("/api/research", json={"question": "Research AAPL", "symbols": ["AAPL"]}),
+                client.get("/api/bot/status"),
+                client.get("/api/bot/events"),
+                client.post("/api/bot/start", json={}),
+                client.post("/api/bot/stop"),
             ]
         for res in checks:
             self.assertEqual(res.status_code, 401, f"Expected 401 for {res.request.url}")
