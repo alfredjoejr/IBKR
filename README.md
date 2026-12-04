@@ -14,7 +14,7 @@ Open the Vite URL printed in the terminal. The Vite server proxies `/api` reques
 
 On Windows, run `.\start.ps1` to launch the API and frontend in separate PowerShell windows after creating `.venv` and installing the backend requirements.
 
-GitHub Actions runs frontend lint/build checks, backend tests, and a Gitleaks secret scan on pushes to `main` and `glassfolio`, and on pull requests targeting `main`.
+GitHub Actions runs frontend lint/build checks, backend tests, and a Gitleaks scan of repository files on pushes to `main` and `glassfolio`, and on pull requests targeting `main`.
 
 ## Modes
 
