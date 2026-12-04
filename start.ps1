@@ -32,20 +32,33 @@ if (-not (Test-Path (Join-Path $projectRoot 'node_modules'))) {
 
 $escapedPython = $pythonPath.Replace("'", "''")
 $escapedNpm = $npmCommand.Source.Replace("'", "''")
-$backendCommand = "Set-Location -LiteralPath '$escapedRoot'; & '$escapedPython' -m uvicorn backend.app.main:app --reload"
-$frontendCommand = "Set-Location -LiteralPath '$escapedRoot'; & '$escapedNpm' run dev"
-$terminal = (Get-Process -Id $PID).Path
+$backendCommand = "Set-Location -LiteralPath '$escapedRoot'; & '$escapedPython' -m uvicorn backend.app.main:app --reload; if (`$LASTEXITCODE -ne 0) { Write-Error ('Backend exited with code {0}.' -f `$LASTEXITCODE) }"
+$frontendCommand = "Set-Location -LiteralPath '$escapedRoot'; & '$escapedNpm' run dev; if (`$LASTEXITCODE -ne 0) { Write-Error ('Frontend exited with code {0}.' -f `$LASTEXITCODE) }"
+$terminalName = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+$terminal = Join-Path $PSHOME $terminalName
 
-Start-Process -FilePath $terminal -WorkingDirectory $projectRoot -ArgumentList @(
-    '-NoExit',
-    '-Command',
-    $backendCommand
-)
+try {
+    $backendWindow = Start-Process -FilePath $terminal -WorkingDirectory $projectRoot -ArgumentList @(
+        '-NoExit',
+        '-NoProfile',
+        '-Command',
+        $backendCommand
+    ) -PassThru
+} catch {
+    throw "Failed to open the backend PowerShell window: $($_.Exception.Message)"
+}
 
-Start-Process -FilePath $terminal -WorkingDirectory $projectRoot -ArgumentList @(
-    '-NoExit',
-    '-Command',
-    $frontendCommand
-)
+try {
+    $frontendWindow = Start-Process -FilePath $terminal -WorkingDirectory $projectRoot -ArgumentList @(
+        '-NoExit',
+        '-NoProfile',
+        '-Command',
+        $frontendCommand
+    ) -PassThru
+} catch {
+    throw "Backend window (process $($backendWindow.Id)) opened, but failed to open the frontend PowerShell window: $($_.Exception.Message)"
+}
 
-Write-Host 'Started the backend and frontend in separate PowerShell windows.'
+Write-Host "Opened backend PowerShell window (process $($backendWindow.Id)); API health: http://127.0.0.1:8000/api/health"
+Write-Host "Opened frontend PowerShell window (process $($frontendWindow.Id)); use the Vite URL printed there."
+Write-Host 'A 404 at http://127.0.0.1:8000/ is expected; the backend serves /api routes.'
