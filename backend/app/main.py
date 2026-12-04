@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
 import re
 from contextlib import asynccontextmanager
@@ -12,11 +13,19 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from google.genai.errors import APIError
 from pydantic import BaseModel, Field, field_validator
 
 from .agent import run_agent
 from .auth import AuthenticatedUser, require_authenticated_user
+from .bot_trading import (
+    BotConfiguration,
+    BotOwnershipError,
+    BotSafetyError,
+    BotStoreError,
+    bot_manager,
+)
 from .providers import BrokerError, IBKRPaperBroker, fetch_finnhub_quote
 from .research import MAX_SYMBOLS, FinnhubResearchProvider, ResearchProviderError, run_research
 from .supabase_store import get_user_watchlist_symbols, save_user_watchlist_symbols
@@ -204,7 +213,10 @@ class PortfolioService:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    yield
+    try:
+        yield
+    finally:
+        await bot_manager.shutdown()
 
 
 _fastapi_kwargs: dict[str, Any] = {
@@ -256,6 +268,60 @@ def service() -> PortfolioService:
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/bot/status")
+async def paper_bot_status(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    return await bot_manager.status_for(user)
+
+
+@app.post("/api/bot/start")
+async def paper_bot_start(
+    settings: BotConfiguration,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    try:
+        return await bot_manager.start(user, settings)
+    except BotOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except BotSafetyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except BotStoreError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/bot/stop")
+async def paper_bot_stop(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    try:
+        return await bot_manager.stop(user)
+    except BotOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@app.get("/api/bot/events")
+async def paper_bot_events(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> StreamingResponse:
+    async def stream_events():
+        async for snapshot in bot_manager.stream(user):
+            if snapshot.get("event") == "heartbeat":
+                yield ": heartbeat\n\n"
+                continue
+            yield f"data: {json.dumps(snapshot, separators=(',', ':'))}\n\n"
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 @app.get("/api/dashboard")

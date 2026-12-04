@@ -1,0 +1,579 @@
+import asyncio
+import os
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from backend.app.bot_trading import (
+    BotConfiguration,
+    BotSafetyError,
+    BotStoreError,
+    IBKRExecutionSession,
+    PaperBotManager,
+    QuoteCache,
+    is_fresh_quote,
+    trend_signal,
+)
+from backend.app.providers import BrokerError
+
+
+def _ready_manager(
+    quote_fetcher: AsyncMock,
+) -> PaperBotManager:
+    store = SimpleNamespace(
+        save=AsyncMock(),
+        load=AsyncMock(return_value=None),
+    )
+    manager = PaperBotManager(
+        quote_fetcher=quote_fetcher,
+        state_store=store,
+    )
+    manager._state["persistence_status"] = "saved"
+    manager._last_persisted_at = time.monotonic()
+    manager._access_token = "test-token"
+    return manager
+
+
+class TrendAndFreshnessTests(unittest.TestCase):
+    def test_trend_signal_requires_history_and_detects_uptrend(self) -> None:
+        self.assertEqual(trend_signal([10, 10.1, 10.2, 10.3, 10.5], window=5), "buy")
+        self.assertEqual(trend_signal([10, 10.2, 10.1, 10.1, 10.0], window=5), "hold")
+        self.assertEqual(trend_signal([10, 11, 12], window=5), "hold")
+
+    def test_quote_freshness_requires_a_recent_source_timestamp(self) -> None:
+        now = datetime.now(timezone.utc)
+        fresh = {"observed_at": (now - timedelta(seconds=20)).isoformat()}
+        stale = {"observed_at": (now - timedelta(minutes=3)).isoformat()}
+        missing = {"observed_at": None}
+        future = {"observed_at": (now + timedelta(minutes=1)).isoformat()}
+
+        self.assertTrue(is_fresh_quote(fresh, now=now, max_age_seconds=90))
+        self.assertFalse(is_fresh_quote(stale, now=now, max_age_seconds=90))
+        self.assertFalse(is_fresh_quote(missing, now=now, max_age_seconds=90))
+        self.assertFalse(is_fresh_quote(future, now=now, max_age_seconds=90))
+
+
+class QuoteCacheTests(unittest.TestCase):
+    def test_concurrent_misses_share_one_provider_request(self) -> None:
+        async def run() -> None:
+            gate = asyncio.Event()
+            calls = 0
+            now = datetime.now(timezone.utc)
+
+            async def fetch(symbol: str) -> dict[str, object]:
+                nonlocal calls
+                calls += 1
+                await gate.wait()
+                return {
+                    "symbol": symbol,
+                    "current_price": 100.0,
+                    "observed_at": now.isoformat(),
+                    "retrieved_at": now.isoformat(),
+                }
+
+            cache = QuoteCache(fetch)
+            first = asyncio.create_task(cache.get("MSFT", ttl_seconds=10))
+            second = asyncio.create_task(cache.get("MSFT", ttl_seconds=10))
+            await asyncio.sleep(0)
+            gate.set()
+            quotes = await asyncio.gather(first, second)
+            self.assertEqual(calls, 1)
+            self.assertEqual(quotes[0], quotes[1])
+
+        asyncio.run(run())
+
+
+class PaperBotEvaluationTests(unittest.TestCase):
+    def test_manual_position_pauses_without_submitting_or_liquidating(self) -> None:
+        async def run() -> None:
+            quote_time = datetime.now(timezone.utc)
+            session = SimpleNamespace(
+                account="DU123456",
+                positions=AsyncMock(
+                    return_value=[
+                        {
+                            "symbol": "MSFT",
+                            "quantity": Decimal("0.25"),
+                            "sec_type": "STK",
+                            "account": "DU123456",
+                        }
+                    ]
+                ),
+                bot_orders=AsyncMock(return_value=[]),
+                place_buy=AsyncMock(),
+            )
+            quote_fetcher = AsyncMock(
+                return_value={
+                    "symbol": "MSFT",
+                    "current_price": 100.0,
+                    "previous_close": 90.0,
+                    "observed_at": quote_time.isoformat(),
+                    "retrieved_at": quote_time.isoformat(),
+                }
+            )
+            manager = _ready_manager(quote_fetcher)
+            manager._session = session
+            manager._owner_id = "user-1"
+            manager._settings = BotConfiguration(budget=Decimal("25"))
+            manager._prices.extend([90.0, 92.0, 94.0, 96.0])
+
+            await manager.evaluate_once()
+            status = await manager.snapshot()
+
+            self.assertEqual(status["state"], "paused")
+            self.assertIn("position", status["last_error"].lower())
+            session.place_buy.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_stale_provider_quote_degrades_without_trading(self) -> None:
+        async def run() -> None:
+            old_time = datetime.now(timezone.utc) - timedelta(minutes=5)
+            session = SimpleNamespace(
+                positions=AsyncMock(return_value=[]),
+                bot_orders=AsyncMock(return_value=[]),
+                place_buy=AsyncMock(),
+            )
+            manager = _ready_manager(
+                AsyncMock(
+                    return_value={
+                        "symbol": "MSFT",
+                        "current_price": 100.0,
+                        "observed_at": old_time.isoformat(),
+                        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+            )
+            manager._session = session
+            manager._owner_id = "user-1"
+            manager._settings = BotConfiguration()
+            manager._prices.extend([90.0, 92.0, 94.0, 96.0])
+
+            await manager.evaluate_once()
+            status = await manager.snapshot()
+
+            self.assertEqual(status["state"], "degraded")
+            self.assertIn("stale", status["last_error"].lower())
+            session.positions.assert_not_awaited()
+            session.place_buy.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_finnhub_outage_is_reported_without_quote_fallback(self) -> None:
+        async def run() -> None:
+            session = SimpleNamespace(
+                account="DU123456",
+                positions=AsyncMock(return_value=[]),
+                bot_orders=AsyncMock(return_value=[]),
+                place_buy=AsyncMock(),
+            )
+            quote_fetcher = AsyncMock(side_effect=BrokerError("Finnhub unavailable."))
+            manager = _ready_manager(quote_fetcher)
+            manager._session = session
+            manager._owner_id = "user-1"
+            manager._settings = BotConfiguration()
+
+            await manager.evaluate_once()
+            status = await manager.snapshot()
+
+            self.assertEqual(status["state"], "degraded")
+            self.assertIn("Finnhub", status["last_error"])
+            self.assertEqual(status["metrics"]["quote_errors"], 1)
+            quote_fetcher.assert_awaited_once_with("MSFT")
+            session.positions.assert_not_awaited()
+            session.place_buy.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_successful_quote_clears_degraded_state_after_recovery(self) -> None:
+        async def run() -> None:
+            quote_time = datetime.now(timezone.utc)
+            session = SimpleNamespace(
+                account="DU123456",
+                positions=AsyncMock(return_value=[]),
+                bot_orders=AsyncMock(return_value=[]),
+                place_buy=AsyncMock(),
+            )
+            quote_fetcher = AsyncMock(
+                side_effect=[
+                    BrokerError("Finnhub unavailable."),
+                    {
+                        "symbol": "MSFT",
+                        "current_price": 100.0,
+                        "observed_at": quote_time.isoformat(),
+                        "retrieved_at": quote_time.isoformat(),
+                    },
+                ]
+            )
+            manager = _ready_manager(quote_fetcher)
+            manager._session = session
+            manager._owner_id = "user-1"
+            manager._settings = BotConfiguration()
+
+            await manager.evaluate_once()
+            self.assertEqual((await manager.snapshot())["state"], "degraded")
+            await manager.evaluate_once()
+            status = await manager.snapshot()
+
+            self.assertEqual(status["state"], "running")
+            self.assertIsNone(status["last_error"])
+            session.place_buy.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_order_quantity_and_limit_price_stay_within_budget_once(self) -> None:
+        async def run() -> None:
+            quote_time = datetime.now(timezone.utc)
+            session = SimpleNamespace(
+                account="DU123456",
+                positions=AsyncMock(return_value=[]),
+                bot_orders=AsyncMock(return_value=[]),
+                place_buy=AsyncMock(return_value="Filled"),
+            )
+            manager = _ready_manager(
+                AsyncMock(
+                    return_value={
+                        "symbol": "MSFT",
+                        "current_price": 54.129,
+                        "observed_at": quote_time.isoformat(),
+                        "retrieved_at": quote_time.isoformat(),
+                    }
+                )
+            )
+            manager._session = session
+            manager._owner_id = "user-1"
+            manager._settings = BotConfiguration(budget=Decimal("25"))
+            manager._order_ref = "GF-BOT-0123456789abcdef0123"
+            manager._prices.extend([50.0, 51.0, 52.0, 53.0])
+
+            await manager.evaluate_once()
+            await manager.evaluate_once()
+
+            session.place_buy.assert_awaited_once()
+            quantity, limit_price, order_ref = session.place_buy.await_args.args
+            self.assertLessEqual(quantity * limit_price, Decimal("25"))
+            self.assertEqual(limit_price, Decimal("54.12"))
+            self.assertLessEqual(len(order_ref), 32)
+            self.assertEqual((await manager.snapshot())["state"], "paused")
+
+        asyncio.run(run())
+
+
+class BotConfigurationTests(unittest.TestCase):
+    def test_risk_settings_are_bounded(self) -> None:
+        with self.assertRaises(ValueError):
+            BotConfiguration(budget=Decimal("1000"))
+        with self.assertRaises(ValueError):
+            BotConfiguration(poll_interval_seconds=1)
+        with self.assertRaises(ValueError):
+            BotConfiguration(trend_window=2)
+
+
+class PaperBotLifecycleTests(unittest.TestCase):
+    def test_concurrent_start_requests_register_only_one_task(self) -> None:
+        async def run() -> None:
+            class HoldingManager(PaperBotManager):
+                async def _run(self) -> None:
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        async with self._lock:
+                            self._state["state"] = "stopped"
+
+            manager = HoldingManager(
+                state_store=SimpleNamespace(
+                    save=AsyncMock(),
+                    load=AsyncMock(return_value=None),
+                )
+            )
+            user = SimpleNamespace(id="user-1", access_token="test-token")
+            first, second = await asyncio.gather(
+                manager.start(user, BotConfiguration()),
+                manager.start(user, BotConfiguration()),
+            )
+            self.assertEqual(first["started_at"], second["started_at"])
+            self.assertIsNotNone(manager._task)
+            self.assertFalse(manager._task.done())
+            stopped = await manager.stop(user)
+            self.assertEqual(stopped["state"], "stopped")
+            stopped_again = await manager.stop(user)
+            self.assertEqual(stopped_again["state"], "stopped")
+
+        asyncio.run(run())
+
+    def test_repeated_concurrent_stop_requests_cancel_task_once(self) -> None:
+        async def run() -> None:
+            release = asyncio.Event()
+
+            class HoldingManager(PaperBotManager):
+                cancellations = 0
+
+                async def _run(self) -> None:
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        self.cancellations += 1
+                        await release.wait()
+                    async with self._lock:
+                        self._state["state"] = "stopped"
+
+            manager = HoldingManager(
+                state_store=SimpleNamespace(
+                    save=AsyncMock(),
+                    load=AsyncMock(return_value=None),
+                )
+            )
+            user = SimpleNamespace(id="user-1", access_token="test-token")
+            await manager.start(user, BotConfiguration())
+
+            first = asyncio.create_task(manager.stop(user))
+            await asyncio.sleep(0)
+            second = asyncio.create_task(manager.stop(user))
+            await asyncio.sleep(0)
+            self.assertEqual(manager.cancellations, 1)
+            release.set()
+            first_status, second_status = await asyncio.gather(first, second)
+            self.assertEqual(first_status["state"], "stopped")
+            self.assertEqual(second_status["state"], "stopped")
+
+        asyncio.run(run())
+
+    def test_persisted_status_is_sanitized_and_stale_activity_bounded(self) -> None:
+        async def run() -> None:
+            store = SimpleNamespace(
+                load=AsyncMock(
+                    return_value={
+                        "state": "running",
+                        "symbol": "AAPL",
+                        "budget": "1000",
+                        "metrics": {"evaluations": 9_999_999_999},
+                        "activity": [
+                            {"at": "2026-01-01T00:00:00+00:00", "event": str(index)}
+                            for index in range(150)
+                        ],
+                    }
+                )
+            )
+            manager = PaperBotManager(state_store=store)
+            user = SimpleNamespace(id="user-1", access_token="test-token")
+
+            status = await manager.status_for(user)
+
+            self.assertEqual(status["state"], "unknown")
+            self.assertEqual(status["symbol"], "MSFT")
+            self.assertEqual(status["budget"], "25")
+            self.assertEqual(status["metrics"]["evaluations"], 2_147_483_647)
+            self.assertEqual(len(status["activity"]), 100)
+
+        asyncio.run(run())
+
+    def test_start_requires_persisting_initial_user_state_before_task(self) -> None:
+        async def run() -> None:
+            store = SimpleNamespace(
+                save=AsyncMock(side_effect=BotStoreError("storage unavailable")),
+                load=AsyncMock(return_value=None),
+            )
+            manager = PaperBotManager(state_store=store)
+            user = SimpleNamespace(id="user-1", access_token="test-token")
+
+            with self.assertRaises(BotStoreError):
+                await manager.start(user, BotConfiguration())
+
+            self.assertIsNone(manager._task)
+            self.assertIsNone(manager._owner_id)
+            store.save.assert_awaited_once()
+
+        asyncio.run(run())
+
+    def test_stop_timeout_reports_unknown_instead_of_stopped(self) -> None:
+        async def run() -> None:
+            release = asyncio.Event()
+            manager = PaperBotManager()
+            user = SimpleNamespace(id="user-1", access_token="test-token")
+            manager._owner_id = user.id
+            manager._access_token = user.access_token
+            manager._stop_event = asyncio.Event()
+
+            async def cannot_finish_cleanup() -> None:
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    await release.wait()
+
+            manager._task = asyncio.create_task(cannot_finish_cleanup())
+            await asyncio.sleep(0)
+            with patch("backend.app.bot_trading.STOP_TIMEOUT_SECONDS", 0.01):
+                status = await manager.stop(user)
+            self.assertEqual(status["state"], "stopping_unknown")
+            release.set()
+            await manager._task
+
+        asyncio.run(run())
+
+
+class IBKRExecutionSafetyTests(unittest.TestCase):
+    def test_connect_failure_always_disconnects(self) -> None:
+        class FakeIB:
+            disconnected = False
+
+            async def connectAsync(self, *_args: object, **_kwargs: object) -> None:
+                raise ConnectionError("mock connection failure")
+
+            def disconnect(self) -> None:
+                self.disconnected = True
+
+        fake = FakeIB()
+        with (
+            patch.dict(os.environ, {"IBKR_MODE": "paper"}),
+            patch("ib_async.IB", return_value=fake),
+        ):
+            session = IBKRExecutionSession(
+                host="127.0.0.1",
+                port=7497,
+                client_id=29,
+            )
+            with self.assertRaises(ConnectionError):
+                asyncio.run(session.connect())
+
+        self.assertTrue(fake.disconnected)
+        self.assertIsNone(session.ib)
+
+    def test_non_paper_port_and_non_du_account_are_rejected(self) -> None:
+        class FakeIB:
+            disconnected = False
+
+            async def connectAsync(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+            def managedAccounts(self) -> list[str]:
+                return ["U123456"]
+
+            def disconnect(self) -> None:
+                self.disconnected = True
+
+        fake = FakeIB()
+        with patch.dict(os.environ, {"IBKR_MODE": "paper"}):
+            live_port = IBKRExecutionSession(
+                host="127.0.0.1",
+                port=7496,
+                client_id=29,
+            )
+            with self.assertRaises(BotSafetyError):
+                asyncio.run(live_port.connect())
+            with patch("ib_async.IB", return_value=fake):
+                non_du = IBKRExecutionSession(
+                    host="127.0.0.1",
+                    port=7497,
+                    client_id=29,
+                )
+                with self.assertRaises(BotSafetyError):
+                    asyncio.run(non_du.connect())
+
+        self.assertTrue(fake.disconnected)
+        self.assertIsNone(non_du.ib)
+
+    def test_order_uses_budget_capped_limit_order_only(self) -> None:
+        async def run() -> None:
+            order = SimpleNamespace(
+                clientId=29,
+                account=None,
+                orderRef="",
+                tif="",
+                outsideRth=True,
+            )
+            captured: dict[str, object] = {}
+            trade = SimpleNamespace(orderStatus=SimpleNamespace(status="Filled"))
+
+            class FakeIB:
+                async def qualifyContractsAsync(self, contract: object) -> list[object]:
+                    captured["contract"] = contract
+                    return [contract]
+
+                def placeOrder(self, contract: object, placed_order: object) -> object:
+                    captured["order"] = placed_order
+                    return trade
+
+                def isConnected(self) -> bool:
+                    return True
+
+            session = IBKRExecutionSession(
+                host="127.0.0.1",
+                port=7497,
+                client_id=29,
+            )
+            session.ib = FakeIB()
+            session.account = "DU123456"
+            with (
+                patch("ib_async.Stock", return_value=object()),
+                patch("ib_async.LimitOrder", return_value=order) as limit_order,
+            ):
+                result = await session.place_buy(
+                    Decimal("0.46"),
+                    Decimal("54.12"),
+                    "GF-BOT-0123456789abcdef0123",
+                )
+
+            limit_order.assert_called_once_with("BUY", 0.46, 54.12)
+            self.assertEqual(result, "Filled")
+            self.assertEqual(order.account, "DU123456")
+            self.assertEqual(order.tif, "DAY")
+            self.assertFalse(order.outsideRth)
+
+        asyncio.run(run())
+
+    def test_orphan_cleanup_cancels_only_this_client_bots_tagged_orders(self) -> None:
+        async def run() -> None:
+            bot_order = SimpleNamespace(
+                clientId=29,
+                account="DU123456",
+                orderRef="GF-BOT-a1b2c3",
+            )
+            manual_order = SimpleNamespace(
+                clientId=29,
+                account="DU123456",
+                orderRef="",
+            )
+            bot_trade = SimpleNamespace(
+                order=bot_order,
+                orderStatus=SimpleNamespace(status="Submitted"),
+            )
+            manual_trade = SimpleNamespace(
+                order=manual_order,
+                orderStatus=SimpleNamespace(status="Submitted"),
+            )
+
+            class FakeIB:
+                def __init__(self) -> None:
+                    self.cancelled = []
+
+                async def reqOpenOrdersAsync(self) -> None:
+                    return None
+
+                def openTrades(self) -> list[SimpleNamespace]:
+                    return [bot_trade, manual_trade]
+
+                def cancelOrder(self, order: object) -> None:
+                    self.cancelled.append(order)
+                    bot_trade.orderStatus.status = "Cancelled"
+
+                def isConnected(self) -> bool:
+                    return True
+
+            fake = FakeIB()
+            session = IBKRExecutionSession(
+                host="127.0.0.1",
+                port=7497,
+                client_id=29,
+            )
+            session.ib = fake
+            session.account = "DU123456"
+
+            await session.cancel_bot_orders()
+
+            self.assertEqual(fake.cancelled, [bot_order])
+            self.assertEqual(manual_trade.orderStatus.status, "Submitted")
+
+        asyncio.run(run())

@@ -19,6 +19,7 @@ import {
   Wallet,
 } from 'lucide-react'
 import './App.css'
+import BotTrading from './BotTrading'
 import LoginPage from './LoginPage'
 import MarketResearch from './MarketResearch'
 import Watchlist from './Watchlist'
@@ -29,7 +30,7 @@ import {
   type DashboardData,
 } from './api'
 
-type View = 'overview' | 'holdings' | 'assistant' | 'research'
+type View = 'overview' | 'holdings' | 'assistant' | 'research' | 'bot'
 type AssistantTurn = { question: string; answer?: string }
 
 const preciseCurrency = new Intl.NumberFormat('en-US', {
@@ -157,6 +158,7 @@ function App() {
     { id: 'holdings', label: 'Holdings', icon: Wallet },
     { id: 'research', label: 'Market research', icon: BarChart3 },
     { id: 'assistant', label: 'AI assistant', icon: MessageSquareText },
+    { id: 'bot', label: 'Paper bot', icon: Bot },
   ]
 
   const title =
@@ -166,7 +168,9 @@ function App() {
         ? 'Holdings'
         : view === 'assistant'
           ? 'AI assistant'
-          : 'Market research'
+            : view === 'research'
+              ? 'Market research'
+              : 'Paper bot'
 
   async function handleRegisterPasskey() {
     if (!supabase) return
@@ -316,7 +320,7 @@ function App() {
             </div>
           )}
 
-          {view !== 'assistant' && view !== 'overview' && (
+          {view !== 'assistant' && view !== 'overview' && view !== 'bot' && (
             <section className="page-heading">
               <h1>{title}</h1>
               {view === 'holdings' && (
@@ -344,6 +348,8 @@ function App() {
 
           {view === 'overview' ? (
             <Watchlist />
+          ) : view === 'bot' ? (
+            <BotTrading />
           ) : view === 'research' ? (
             <MarketResearch />
           ) : view === 'assistant' ? (
