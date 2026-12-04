@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import re
 from contextlib import asynccontextmanager
@@ -187,7 +188,20 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Glassfolio API", version="0.1.0", lifespan=lifespan)
+_fastapi_kwargs: dict[str, Any] = {
+    "title": "Glassfolio API",
+    "version": "0.1.0",
+    "lifespan": lifespan,
+}
+if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+    _fastapi_kwargs["telemetry"] = {
+        "tracing": False,
+        "metrics": False,
+        "logs": False,
+        "operation_spans": False,
+    }
+
+app = FastAPI(**_fastapi_kwargs)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
