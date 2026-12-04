@@ -371,43 +371,41 @@ function App() {
             </div>
           )}
 
-          <section className="page-heading">
-            <div>
-              {view !== 'assistant' && (
+          {view !== 'assistant' && (
+            <section className="page-heading">
+              <div>
                 <div className="eyebrow">
                   {view === 'research' ? 'MARKET CONTEXT' : 'YOUR ACCOUNT'}
                 </div>
-              )}
-              <h1>{title}</h1>
-              <p>
-                {view === 'research'
-                  ? 'A prompt-first workspace for sourced, timestamped market context.'
-                  : view === 'assistant'
-                    ? 'Ask about your portfolio data.'
+                <h1>{title}</h1>
+                <p>
+                  {view === 'research'
+                    ? 'A prompt-first workspace for sourced, timestamped market context.'
                     : 'A clear view of your investments.'}
-              </p>
-            </div>
-            {view !== 'research' && view !== 'assistant' && (
-              <div className="heading-actions">
-                <button
-                  className="button button-quiet"
-                  onClick={() => setView('assistant')}
-                  type="button"
-                >
-                  <Bot size={16} />
-                  Ask AI
-                </button>
-                <button
-                  className="button button-primary"
-                  onClick={() => void loadDashboard()}
-                  type="button"
-                >
-                  <RefreshCw size={15} className={loading ? 'spinning' : ''} />
-                  Refresh data
-                </button>
+                </p>
               </div>
-            )}
-          </section>
+              {view !== 'research' && (
+                <div className="heading-actions">
+                  <button
+                    className="button button-quiet"
+                    onClick={() => setView('assistant')}
+                    type="button"
+                  >
+                    <Bot size={16} />
+                    Ask AI
+                  </button>
+                  <button
+                    className="button button-primary"
+                    onClick={() => void loadDashboard()}
+                    type="button"
+                  >
+                    <RefreshCw size={15} className={loading ? 'spinning' : ''} />
+                    Refresh data
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
 
           {view === 'research' ? (
             <MarketResearch />
