@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
   ArrowDownRight,
@@ -7,34 +7,25 @@ import {
   Bot,
   ChevronDown,
   CircleHelp,
-  Command,
   LayoutDashboard,
   LoaderCircle,
   MessageSquareText,
   RefreshCw,
   Search,
   Send,
-  ShieldCheck,
   Wallet,
 } from 'lucide-react'
 import './App.css'
 import MarketResearch from './MarketResearch'
+import Watchlist from './Watchlist'
 import {
   askAssistant,
   getDashboard,
-  getHistory,
   type DashboardData,
-  type HistoryPoint,
 } from './api'
 
 type View = 'overview' | 'holdings' | 'assistant' | 'research'
 type AssistantTurn = { question: string; answer?: string }
-
-const currency = new Intl.NumberFormat('en-US', {
-  style: 'currency',
-  currency: 'USD',
-  maximumFractionDigits: 0,
-})
 
 const preciseCurrency = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -42,10 +33,6 @@ const preciseCurrency = new Intl.NumberFormat('en-US', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
 })
-
-function formatCompact(value: number) {
-  return currency.format(value)
-}
 
 function formatAccount(value: number, currencyCode: string) {
   return new Intl.NumberFormat('en-US', {
@@ -60,74 +47,10 @@ function formatSigned(value: number) {
   return value >= 0 ? `+${formatted}` : `-${formatted}`
 }
 
-function EquityChart({ points }: { points: HistoryPoint[] }) {
-  const chart = useMemo(() => {
-    if (!points.length) return { line: '', area: '', min: 0, max: 0 }
-
-    const values = points.map((point) => point.value)
-    const min = Math.min(...values)
-    const max = Math.max(...values)
-    const spread = max - min || 1
-    const coordinates = values.map((value, index) => {
-      const x = (index / Math.max(values.length - 1, 1)) * 1000
-      const y = 240 - ((value - min) / spread) * 205
-      return `${x},${y}`
-    })
-    const line = coordinates.join(' ')
-    return { line, area: `0,260 ${line} 1000,260`, min, max }
-  }, [points])
-
-  if (!points.length) {
-    return <div className="chart-empty">No chart data available</div>
-  }
-
-  return (
-    <div className="chart-wrap">
-      <div className="chart-values">
-        <span>{formatCompact(chart.max)}</span>
-        <span>{formatCompact((chart.max + chart.min) / 2)}</span>
-        <span>{formatCompact(chart.min)}</span>
-      </div>
-      <svg
-        className="equity-chart"
-        viewBox="0 0 1000 260"
-        role="img"
-        aria-label="Market price over time"
-        preserveAspectRatio="none"
-      >
-        <defs>
-          <linearGradient id="chart-fill" x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0%" stopColor="#8c7dff" stopOpacity=".24" />
-            <stop offset="100%" stopColor="#8c7dff" stopOpacity="0" />
-          </linearGradient>
-        </defs>
-        {[45, 115, 185, 255].map((y) => (
-          <line
-            key={y}
-            x1="0"
-            x2="1000"
-            y1={y}
-            y2={y}
-            className="chart-grid"
-          />
-        ))}
-        <polygon points={chart.area} fill="url(#chart-fill)" />
-        <polyline points={chart.line} className="chart-line" />
-      </svg>
-      <div className="chart-dates">
-        <span>{points[0]?.date}</span>
-        <span>{points[Math.floor(points.length / 2)]?.date}</span>
-        <span>{points[points.length - 1]?.date}</span>
-      </div>
-    </div>
-  )
-}
-
 function App() {
   const [dashboard, setDashboard] = useState<DashboardData | null>(null)
-  const [history, setHistory] = useState<HistoryPoint[]>([])
   const [view, setView] = useState<View>('overview')
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [selectedSymbol, setSelectedSymbol] = useState('')
   const [question, setQuestion] = useState('')
@@ -136,24 +59,15 @@ function App() {
   const [asking, setAsking] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
   const transcriptRef = useRef<HTMLDivElement>(null)
-  const historyChangePct =
-    history.length > 1
-      ? ((history[history.length - 1].value - history[0].value) /
-          history[0].value) *
-        100
-      : null
+  const holdingsRequestedRef = useRef(false)
 
-  function applyDashboard(data: DashboardData) {
-    setDashboard(data)
-    setHistory(data.equity_curve)
-    setSelectedSymbol(data.positions[0]?.symbol ?? '')
-  }
-
-  async function loadDashboard() {
+  const loadDashboard = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
-      applyDashboard(await getDashboard())
+      const data = await getDashboard()
+      setDashboard(data)
+      setSelectedSymbol(data.positions[0]?.symbol ?? '')
     } catch (requestError) {
       setError(
         requestError instanceof Error
@@ -163,43 +77,14 @@ function App() {
     } finally {
       setLoading(false)
     }
-  }
-
-  useEffect(() => {
-    let active = true
-    getDashboard()
-      .then((data) => {
-        if (active) applyDashboard(data)
-      })
-      .catch((requestError: unknown) => {
-        if (active) {
-          setError(
-            requestError instanceof Error
-              ? requestError.message
-              : 'Unable to load account data.',
-          )
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false)
-      })
-    return () => {
-      active = false
-    }
   }, [])
 
-  async function selectPosition(symbol: string) {
-    setSelectedSymbol(symbol)
-    try {
-      setHistory(await getHistory(symbol))
-    } catch (requestError) {
-      setError(
-        requestError instanceof Error
-          ? requestError.message
-          : 'Unable to load market history.',
-      )
+  useEffect(() => {
+    if (view === 'holdings' && !holdingsRequestedRef.current) {
+      holdingsRequestedRef.current = true
+      void loadDashboard()
     }
-  }
+  }, [view, loadDashboard])
 
   async function submitQuestion(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -266,12 +151,11 @@ function App() {
           <span className="account-avatar">A</span>
           <span className="workspace-copy">
             <strong>My portfolio</strong>
-            <small>IBKR account</small>
+            <small>Portfolio</small>
           </span>
           <ChevronDown size={15} />
         </div>
 
-        <div className="nav-caption">WORKSPACE</div>
         <nav className="main-nav" aria-label="Main navigation">
           {navItems.map(({ id, label, icon: Icon }) => (
             <button
@@ -288,16 +172,6 @@ function App() {
         </nav>
 
         <div className="sidebar-bottom">
-          <div className="connection-card">
-            <span className="connection-icon">
-              <ShieldCheck size={16} />
-            </span>
-            <span>
-              <strong>Read-only mode</strong>
-              <small>No orders can be placed</small>
-            </span>
-            <span className="status-dot" />
-          </div>
           <button className="help-link" type="button">
             <CircleHelp size={16} />
             <span>Help & support</span>
@@ -306,7 +180,7 @@ function App() {
             <div className="profile-avatar">AJ</div>
             <div className="profile-copy">
               <strong>Account owner</strong>
-              <small>Personal workspace</small>
+              <small>Personal</small>
             </div>
             <button className="icon-button profile-menu" aria-label="Account menu">
               <ChevronDown size={16} />
@@ -318,26 +192,16 @@ function App() {
       <main className="main-area">
         <header className="topbar">
           <div className="breadcrumb">
-            <span>Workspace</span>
-            <span className="breadcrumb-slash">/</span>
             <strong>{title}</strong>
           </div>
           <div className="topbar-actions">
-            <div
-              className={`mode-badge ${view === 'research' ? '' : dashboard?.mode === 'paper' ? 'paper' : ''} ${view !== 'research' && !dashboard && !loading ? 'offline' : ''}`}
-            >
-              <span className="status-dot" />
-              {view === 'research'
-                ? 'Sample preview'
-                : dashboard?.mode === 'paper'
-                  ? 'Paper account'
-                  : dashboard
-                    ? 'Demo data'
-                    : loading
-                      ? 'Connecting'
-                      : 'Unavailable'}
-            </div>
-            {view !== 'research' && view !== 'assistant' && (
+            {view === 'holdings' && dashboard && (
+              <div className="mode-badge paper">
+                <span className="status-dot" />
+                Paper
+              </div>
+            )}
+            {view === 'holdings' && (
               <button
                 className="icon-button refresh-button"
                 onClick={() => void loadDashboard()}
@@ -348,21 +212,17 @@ function App() {
                 <RefreshCw size={16} className={loading ? 'spinning' : ''} />
               </button>
             )}
-            <div className="date-label">
-              <span className="date-dot" />
-              {view === 'research'
-                ? 'Not connected to market data'
-                : dashboard
-                  ? `Updated ${dashboard.last_updated}`
-                  : loading
-                    ? 'Connecting'
-                    : 'Offline'}
-            </div>
+            {view === 'holdings' && dashboard && (
+              <div className="date-label">
+                <span className="date-dot" />
+                Updated {dashboard.last_updated}
+              </div>
+            )}
           </div>
         </header>
 
         <div className="content">
-          {error && (
+          {view === 'holdings' && error && (
             <div className="error-banner" role="alert">
               <span>{error}</span>
               <button type="button" onClick={() => void loadDashboard()}>
@@ -371,20 +231,10 @@ function App() {
             </div>
           )}
 
-          {view !== 'assistant' && (
+          {view !== 'assistant' && view !== 'overview' && (
             <section className="page-heading">
-              <div>
-                <div className="eyebrow">
-                  {view === 'research' ? 'MARKET CONTEXT' : 'YOUR ACCOUNT'}
-                </div>
-                <h1>{title}</h1>
-                <p>
-                  {view === 'research'
-                    ? 'A prompt-first workspace for sourced, timestamped market context.'
-                    : 'A clear view of your investments.'}
-                </p>
-              </div>
-              {view !== 'research' && (
+              <h1>{title}</h1>
+              {view === 'holdings' && (
                 <div className="heading-actions">
                   <button
                     className="button button-quiet"
@@ -400,14 +250,16 @@ function App() {
                     type="button"
                   >
                     <RefreshCw size={15} className={loading ? 'spinning' : ''} />
-                    Refresh data
+                    Refresh
                   </button>
                 </div>
               )}
             </section>
           )}
 
-          {view === 'research' ? (
+          {view === 'overview' ? (
+            <Watchlist />
+          ) : view === 'research' ? (
             <MarketResearch />
           ) : view === 'assistant' ? (
             <section className="assistant-layout glass-panel">
@@ -422,9 +274,8 @@ function App() {
                   <div className="assistant-empty-state">
                     <strong>What would you like to know?</strong>
                     <p>
-                      Ask about your account or holdings. Demo values are
-                      simulated and historical bars are unavailable; live
-                      research uses sourced provider data when configured.
+                      Ask for real-time stock quotes, or ask about your account
+                      summary, holdings, and market history.
                     </p>
                   </div>
                 ) : (
@@ -501,7 +352,7 @@ function App() {
                   </strong>
                   <div className="metric-foot">
                     {dashboard.account.daily_pnl === null ? (
-                      <span className="neutral-note">Daily P&amp;L unavailable</span>
+                      <span className="neutral-note">—</span>
                     ) : (
                       <>
                         <span
@@ -563,7 +414,7 @@ function App() {
                   <div className="metric-foot">
                     <span className="neutral-note">
                       {dashboard.account.unrealized_pnl === null
-                        ? 'Unavailable from IBKR'
+                        ? '—'
                         : 'Across all holdings'}
                     </span>
                     <span>{dashboard.positions.length} assets</span>
@@ -571,163 +422,39 @@ function App() {
                 </article>
               </section>
 
-              {view === 'overview' ? (
-                <div className="dashboard-grid">
-                  <section className="panel chart-panel glass-panel">
-                    <div className="panel-heading">
-                      <div>
-                        <h2>Market performance</h2>
-                        <p>
-                          {selectedSymbol
-                            ? `${selectedSymbol} · 1 month`
-                            : 'Portfolio value · 1 month'}
-                        </p>
-                      </div>
-                      <button className="period-select" type="button">
-                        1M <ChevronDown size={14} />
-                      </button>
-                    </div>
-                    <div className="chart-summary">
-                      <strong>
-                        {preciseCurrency.format(
-                          history[history.length - 1]?.value ??
-                            dashboard.account.net_liquidation,
-                        )}
-                      </strong>
-                      {historyChangePct === null ? (
-                        <span className="neutral-note">—</span>
-                      ) : (
-                        <span
-                          className={
-                            historyChangePct >= 0
-                              ? 'change-positive'
-                              : 'change-negative'
-                          }
-                        >
-                          {historyChangePct >= 0 ? (
-                            <ArrowUpRight size={14} />
-                          ) : (
-                            <ArrowDownRight size={14} />
-                          )}
-                          {historyChangePct >= 0 ? '+' : ''}
-                          {historyChangePct.toFixed(2)}%
-                        </span>
-                      )}
-                    </div>
-                    <EquityChart points={history} />
-                  </section>
-
-                  <HoldingsPanel
-                    positions={dashboard.positions.slice(0, 5)}
-                    selectedSymbol={selectedSymbol}
-                    onSelect={selectPosition}
-                    onViewAll={() => setView('holdings')}
-                  />
-                </div>
-              ) : (
-                <section className="panel holdings-full glass-panel">
-                  <div className="panel-heading holdings-heading">
-                    <div>
-                      <h2>All holdings</h2>
-                      <p>Positions in your account</p>
-                    </div>
-                    <label className="table-search">
-                      <Search size={15} />
-                      <input
-                        aria-label="Search holdings"
-                        placeholder="Search"
-                        value={searchTerm}
-                        onChange={(event) => setSearchTerm(event.target.value)}
-                      />
-                    </label>
+              <section className="panel holdings-full glass-panel">
+                <div className="panel-heading holdings-heading">
+                  <div>
+                    <h2>All holdings</h2>
+                    <p>Positions in your account</p>
                   </div>
-                  <HoldingsTable
-                    positions={dashboard.positions.filter((position) =>
-                      `${position.symbol} ${position.name}`
-                        .toLowerCase()
-                        .includes(searchTerm.trim().toLowerCase()),
-                    )}
-                    selectedSymbol={selectedSymbol}
-                    onSelect={selectPosition}
-                  />
-                </section>
-              )}
-
-              {view === 'overview' && (
-                <div className="bottom-grid">
-                  <section className="account-note glass-panel">
-                    <div className="note-icon">
-                      <ShieldCheck size={18} />
-                    </div>
-                    <div>
-                      <strong>Read-only connection</strong>
-                      <p>
-                        This dashboard can view account data only. Trading
-                        actions are not enabled.
-                      </p>
-                    </div>
-                  </section>
-                  <button
-                    className="assistant-cta glass-panel"
-                    onClick={() => setView('assistant')}
-                    type="button"
-                  >
-                    <span className="cta-icon">
-                      <Bot size={19} />
-                    </span>
-                    <span>
-                      <strong>Ask assistant</strong>
-                      <small>Get insights from your account data</small>
-                    </span>
-                    <ArrowUpRight size={17} />
-                  </button>
+                  <label className="table-search">
+                    <Search size={15} />
+                    <input
+                      aria-label="Search holdings"
+                      placeholder="Search"
+                      value={searchTerm}
+                      onChange={(event) => setSearchTerm(event.target.value)}
+                    />
+                  </label>
                 </div>
-              )}
+                <HoldingsTable
+                  positions={dashboard.positions.filter((position) =>
+                    `${position.symbol} ${position.name}`
+                      .toLowerCase()
+                      .includes(searchTerm.trim().toLowerCase()),
+                  )}
+                  selectedSymbol={selectedSymbol}
+                  onSelect={setSelectedSymbol}
+                />
+              </section>
             </>
           ) : (
             <div className="loading-state">No account data available.</div>
           )}
         </div>
-        <footer className="footer">
-          <span>Glassfolio <span className="footer-separator">·</span> IBKR read-only dashboard</span>
-          <span className="footer-safe"><ShieldCheck size={13} /> Local connection</span>
-          <span className="keyboard-hint"><Command size={12} /> K</span>
-        </footer>
       </main>
     </div>
-  )
-}
-
-function HoldingsPanel({
-  positions,
-  selectedSymbol,
-  onSelect,
-  onViewAll,
-}: {
-  positions: DashboardData['positions']
-  selectedSymbol: string
-  onSelect: (symbol: string) => void
-  onViewAll: () => void
-}) {
-  return (
-    <section className="panel holdings-panel glass-panel">
-      <div className="panel-heading">
-        <div>
-          <h2>Top holdings</h2>
-          <p>By market value</p>
-        </div>
-        <button className="text-button" onClick={onViewAll} type="button">
-          View all
-          <ArrowUpRight size={14} />
-        </button>
-      </div>
-      <HoldingsTable
-        positions={positions}
-        selectedSymbol={selectedSymbol}
-        onSelect={onSelect}
-        compact
-      />
-    </section>
   )
 }
 

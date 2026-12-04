@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import math
+from datetime import datetime, timezone
 from typing import Any
+
+import httpx
+
+FINNHUB_QUOTE_URL = "https://finnhub.io/api/v1/quote"
 
 
 class BrokerError(RuntimeError):
@@ -10,6 +15,8 @@ class BrokerError(RuntimeError):
 
 
 def finite_number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -17,75 +24,68 @@ def finite_number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-class DemoBroker:
-    _positions = [
-        {
-            "symbol": "AAPL",
-            "name": "Apple Inc.",
-            "quantity": 28,
-            "avg_cost": 187.4,
-            "market_price": 213.07,
-            "market_value": 5965.96,
-            "unrealized_pnl": 718.76,
-            "change_pct": 1.24,
-        },
-        {
-            "symbol": "MSFT",
-            "name": "Microsoft Corp.",
-            "quantity": 12,
-            "avg_cost": 402.1,
-            "market_price": 428.76,
-            "market_value": 5145.12,
-            "unrealized_pnl": 319.92,
-            "change_pct": 0.82,
-        },
-        {
-            "symbol": "NVDA",
-            "name": "NVIDIA Corp.",
-            "quantity": 18,
-            "avg_cost": 109.55,
-            "market_price": 124.62,
-            "market_value": 2243.16,
-            "unrealized_pnl": 271.26,
-            "change_pct": 2.18,
-        },
-        {
-            "symbol": "GOOGL",
-            "name": "Alphabet Inc.",
-            "quantity": 9,
-            "avg_cost": 165.22,
-            "market_price": 176.31,
-            "market_value": 1586.79,
-            "unrealized_pnl": 99.81,
-            "change_pct": -0.36,
-        },
-        {
-            "symbol": "AMZN",
-            "name": "Amazon.com Inc.",
-            "quantity": 7,
-            "avg_cost": 184.8,
-            "market_price": 191.13,
-            "market_value": 1337.91,
-            "unrealized_pnl": 44.31,
-            "change_pct": 0.57,
-        },
-    ]
+async def fetch_finnhub_quote(
+    symbol: str,
+    api_key: str,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    normalized = symbol.strip().upper()
+    if not api_key:
+        raise BrokerError(
+            "Real-time quotes require FINNHUB_API_KEY in the backend .env file."
+        )
 
-    async def get_account_summary(self) -> dict[str, Any]:
-        return {
-            "net_liquidation": 48762.34,
-            "cash": 32483.40,
-            "buying_power": 64966.80,
-            "daily_pnl": 382.18,
-            "unrealized_pnl": sum(item["unrealized_pnl"] for item in self._positions),
-            "currency": "USD",
-        }
+    async def _request(http_client: httpx.AsyncClient) -> Any:
+        try:
+            response = await http_client.get(
+                FINNHUB_QUOTE_URL,
+                params={"symbol": normalized, "token": api_key},
+            )
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPStatusError as exc:
+            raise BrokerError(
+                f"Finnhub returned HTTP {exc.response.status_code} for {normalized}."
+            ) from exc
+        except (httpx.RequestError, ValueError) as exc:
+            raise BrokerError(
+                f"Could not fetch live quote for {normalized} from Finnhub."
+            ) from exc
 
-    async def get_positions(self) -> list[dict[str, Any]]:
-        return [position.copy() for position in self._positions]
+    if client is not None:
+        payload = await _request(client)
+    else:
+        async with httpx.AsyncClient(timeout=10.0) as http_client:
+            payload = await _request(http_client)
 
-    async def get_history(self, symbol: str) -> list[dict[str, Any]]:
-        return []
+    if not isinstance(payload, dict):
+        raise BrokerError(f"Finnhub returned an invalid quote response for {normalized}.")
+
+    current_price = finite_number(payload.get("c"))
+    if current_price is None or current_price <= 0:
+        raise BrokerError(f"No live quote data available from Finnhub for {normalized}.")
+
+    timestamp = finite_number(payload.get("t"))
+    observed_at = (
+        datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+        if timestamp is not None and timestamp > 0
+        else None
+    )
+
+    return {
+        "symbol": normalized,
+        "current_price": current_price,
+        "change": finite_number(payload.get("d")),
+        "change_pct": finite_number(payload.get("dp")),
+        "high": finite_number(payload.get("h")),
+        "low": finite_number(payload.get("l")),
+        "open": finite_number(payload.get("o")),
+        "previous_close": finite_number(payload.get("pc")),
+        "observed_at": observed_at,
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        "currency": "USD",
+        "provider": "Finnhub",
+    }
 
 
 class IBKRPaperBroker:

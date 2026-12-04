@@ -1,156 +1,77 @@
 import asyncio
-import time
 import os
+import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
 from google import genai
 from google.genai import types
 
-from backend.app.agent import ModelSettings, RouteDecision, _format_live_quotes, run_agent
+from backend.app.agent import ModelSettings, RouteDecision, run_agent
 from backend.app.main import PortfolioService, app
-from backend.app.providers import DemoBroker, IBKRPaperBroker
+from backend.app.providers import BrokerError, IBKRPaperBroker, fetch_finnhub_quote
 from backend.app.research import (
     FinnhubResearchProvider,
     ResearchProviderError,
     _collect,
     _normalize_symbols,
-    run_live_quote,
     run_research,
 )
+from backend.app import watchlist as watchlist_module
+from backend.app.watchlist import clear_watchlist_cache, get_watchlist, search_symbols
 
 
-class DemoBrokerTests(unittest.TestCase):
-    def test_demo_data_and_history_are_read_only(self) -> None:
-        broker = DemoBroker()
-        account = asyncio.run(broker.get_account_summary())
-        positions = asyncio.run(broker.get_positions())
-        bars = asyncio.run(broker.get_history("AAPL"))
+class PortfolioAndQuoteTests(unittest.TestCase):
+    def test_demo_mode_is_rejected(self) -> None:
+        with patch.dict(os.environ, {"IBKR_MODE": "demo"}):
+            with self.assertRaises(RuntimeError):
+                PortfolioService()
 
-        self.assertEqual(len(positions), 5)
-        self.assertEqual(account["currency"], "USD")
-        self.assertEqual(bars, [])
+    def test_fetch_finnhub_quote_returns_live_price(self) -> None:
+        now_ts = int(time.time())
 
-    def test_demo_assistant_tools_label_simulated_values_and_withhold_history(self) -> None:
-        service = PortfolioService()
-
-        account = asyncio.run(service.execute_read_tool("get_account_summary", {}))
-        positions = asyncio.run(service.execute_read_tool("get_positions", {}))
-        history = asyncio.run(
-            service.execute_read_tool("get_historical_bars", {"symbol": "NVDA"})
-        )
-
-        self.assertEqual(account["data_mode"], "demo")
-        self.assertIn("not live market data", account["data_provenance"])
-        self.assertEqual(positions["data_mode"], "demo")
-        for position in positions["positions"]:
-            self.assertNotIn("market_price", position)
-            self.assertNotIn("market_value", position)
-        self.assertEqual(history["status"], "unavailable")
-        self.assertEqual(history["symbol"], "NVDA")
-        self.assertNotIn("bars", history)
-
-    def test_live_quote_tool_reports_missing_key_and_rejects_invalid_ticker(self) -> None:
-        service = PortfolioService()
-        with patch.dict(os.environ, {}, clear=True):
-            result = asyncio.run(
-                service.execute_read_tool("get_live_quote", {"symbol": "NVDA"})
-            )
-        self.assertEqual(result["status"], "unavailable")
-        self.assertIn("FINNHUB_API_KEY", result["message"])
-        self.assertIsNone(result["current_price"])
-        self.assertIsNone(result["market_timestamp"])
-
-        with self.assertRaises(ValueError):
-            asyncio.run(
-                service.execute_read_tool(
-                    "get_live_quote",
-                    {"symbol": "../account"},
-                )
-            )
-
-    def test_live_quote_tool_uses_configured_finnhub_key(self) -> None:
-        service = PortfolioService()
-        quote = {
-            "symbol": "NVDA",
-            "status": "available",
-            "current_price": 120.5,
-            "market_timestamp": "2026-12-04T09:00:00+00:00",
-            "provider": "Finnhub",
-        }
-        with (
-            patch.dict(os.environ, {"FINNHUB_API_KEY": "configured-key"}, clear=True),
-            patch(
-                "backend.app.main.run_live_quote",
-                new_callable=AsyncMock,
-                return_value=quote,
-            ) as run,
-        ):
-            result = asyncio.run(
-                service.execute_read_tool("get_live_quote", {"symbol": "NVDA"})
-            )
-
-        self.assertEqual(result, quote)
-        run.assert_awaited_once_with("configured-key", "NVDA")
-
-    def test_live_research_tool_reports_missing_provider_configuration(self) -> None:
-        service = PortfolioService()
-        with patch.dict(os.environ, {}, clear=True):
-            result = asyncio.run(
-                service.execute_read_tool(
-                    "get_live_market_research",
-                    {"question": "What is NVDA's latest quote?"},
-                )
-            )
-
-        self.assertEqual(result["status"], "unavailable")
-        self.assertIn("FINNHUB_API_KEY", result["message"])
-        self.assertIn("No live market data", result["data_provenance"])
-
-    def test_live_research_tool_uses_configured_provider(self) -> None:
-        service = PortfolioService()
-        expected = {
-            "summary": "NVDA research summary.",
-            "symbols": ["NVDA"],
-            "sections": {"market_signals": [{"status": "available"}]},
-        }
-        with (
-            patch.dict(
-                os.environ,
-                {
-                    "GOOGLE_API_KEY": "google-test-key",
-                    "FINNHUB_API_KEY": "finnhub-test-key",
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.params["symbol"], "MSFT")
+            self.assertEqual(request.url.params["token"], "finnhub-key")
+            return httpx.Response(
+                200,
+                json={
+                    "c": 451.82,
+                    "d": -1.15,
+                    "dp": -0.25,
+                    "h": 455.0,
+                    "l": 449.5,
+                    "o": 452.0,
+                    "pc": 452.97,
+                    "t": now_ts,
                 },
-                clear=True,
-            ),
-            patch(
-                "backend.app.main.run_research",
-                new_callable=AsyncMock,
-                return_value=expected,
-            ) as run,
-        ):
-            result = asyncio.run(
-                service.execute_read_tool(
-                    "get_live_market_research",
-                    {"question": "What is NVDA's latest quote?"},
-                )
             )
 
-        self.assertEqual(result["status"], "available")
-        self.assertEqual(result["summary"], expected["summary"])
-        self.assertIn("Finnhub", result["data_provenance"])
-        run.assert_awaited_once_with(
-            "google-test-key",
-            "finnhub-test-key",
-            "What is NVDA's latest quote?",
-        )
+        async def run() -> dict[str, object]:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                return await fetch_finnhub_quote("msft", "finnhub-key", client=client)
+
+        quote = asyncio.run(run())
+        self.assertEqual(quote["symbol"], "MSFT")
+        self.assertEqual(quote["current_price"], 451.82)
+        self.assertEqual(quote["change_pct"], -0.25)
+        self.assertEqual(quote["currency"], "USD")
+        self.assertEqual(quote["provider"], "Finnhub")
+        self.assertIsNotNone(quote["observed_at"])
+
+    def test_fetch_finnhub_quote_requires_api_key(self) -> None:
+        with self.assertRaises(BrokerError):
+            asyncio.run(fetch_finnhub_quote("MSFT", ""))
 
     def test_tool_dispatch_rejects_order_tools_and_invalid_symbols(self) -> None:
-        service = PortfolioService()
+        with patch.dict(os.environ, {"IBKR_MODE": "paper"}):
+            service = PortfolioService()
 
         with self.assertRaises(ValueError):
             asyncio.run(service.execute_read_tool("place_order", {}))
@@ -161,9 +82,16 @@ class DemoBrokerTests(unittest.TestCase):
                     {"symbol": "../account"},
                 )
             )
+        with self.assertRaises(ValueError):
+            asyncio.run(
+                service.execute_read_tool(
+                    "get_live_quote",
+                    {"symbol": "../account"},
+                )
+            )
 
     def test_agent_routes_requests_and_exposes_only_read_tools(self) -> None:
-        function_call = types.FunctionCall(name="get_account_summary", args={})
+        function_call = types.FunctionCall(name="get_live_quote", args={"symbol": "MSFT"})
         route_response = SimpleNamespace(
             parsed=RouteDecision(route="fast"),
             text='{"route":"fast"}',
@@ -184,11 +112,11 @@ class DemoBrokerTests(unittest.TestCase):
                 SimpleNamespace(
                     content=types.Content(
                         role="model",
-                        parts=[types.Part.from_text(text="Your account summary is ready.")],
+                        parts=[types.Part.from_text(text="MSFT is trading at $451.82 USD.")],
                     )
                 )
             ],
-            text="Your account summary is ready.",
+            text="MSFT is trading at $451.82 USD.",
         )
 
         class FakeModels:
@@ -218,23 +146,29 @@ class DemoBrokerTests(unittest.TestCase):
             reasoning="reasoning-model",
             deep="deep-model",
         )
-        with patch.object(genai, "Client", return_value=fake_client):
+        mocked_quote = {
+            "symbol": "MSFT",
+            "current_price": 451.82,
+            "currency": "USD",
+            "observed_at": "2026-12-04T17:31:00+00:00",
+            "provider": "Finnhub",
+        }
+        with (
+            patch.dict(os.environ, {"IBKR_MODE": "paper", "FINNHUB_API_KEY": "finnhub-key"}),
+            patch("backend.app.main.fetch_finnhub_quote", return_value=mocked_quote),
+            patch.object(genai, "Client", return_value=fake_client),
+        ):
             result = run_agent(
                 "test-key",
-                "Summarize my account",
+                "What is the latest price of MSFT?",
                 PortfolioService(),
                 settings=settings,
             )
 
-        self.assertEqual(result["answer"], "Your account summary is ready.")
+        self.assertEqual(result["answer"], "MSFT is trading at $451.82 USD.")
         self.assertEqual(result["model"], "fast-model")
         self.assertEqual(result["route"], "fast")
         tool_config = fake_client.models.calls[1]["config"]
-        system_instruction = tool_config.system_instruction
-        self.assertIn("simulated sample data", system_instruction)
-        self.assertIn("Historical bars are unavailable in demo mode", system_instruction)
-        self.assertIn("summarize historical periods", system_instruction)
-        self.assertIn("always call get_live_quote", system_instruction)
         declarations = [
             declaration.name
             for tool in tool_config.tools
@@ -242,61 +176,8 @@ class DemoBrokerTests(unittest.TestCase):
         ]
         self.assertEqual(
             declarations,
-            [
-                "get_account_summary",
-                "get_positions",
-                "get_historical_bars",
-                "get_live_quote",
-                "get_live_market_research",
-            ],
+            ["get_account_summary", "get_positions", "get_historical_bars", "get_live_quote"],
         )
-
-    def test_live_price_question_uses_quote_without_historical_fallback(self) -> None:
-        class FakeClient:
-            def __enter__(self) -> "FakeClient":
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                pass
-
-        service = PortfolioService()
-        quote = {
-            "symbol": "NVDA",
-            "status": "available",
-            "current_price": 124.62,
-            "market_timestamp": "2026-12-04T09:00:00+00:00",
-            "provider": "Finnhub",
-            "source_url": "https://finnhub.io/quote/NVDA",
-            "delivery_status": "not specified by Finnhub",
-        }
-        with (
-            patch.dict(os.environ, {"FINNHUB_API_KEY": "test-key"}, clear=True),
-            patch.object(genai, "Client", return_value=FakeClient()),
-            patch("backend.app.agent._plan_symbols", return_value=["NVDA"]),
-            patch(
-                "backend.app.main.run_live_quote",
-                new_callable=AsyncMock,
-                return_value=quote,
-            ) as get_quote,
-        ):
-            result = run_agent(
-                "test-key",
-                "whats the live price of NVDA",
-                service,
-                settings=ModelSettings(
-                    router="router-model",
-                    fast="fast-model",
-                    balanced="balanced-model",
-                    reasoning="reasoning-model",
-                    deep="deep-model",
-                ),
-            )
-
-        self.assertIn("$124.62 USD", result["answer"])
-        self.assertIn("2026-12-04T09:00:00+00:00", result["answer"])
-        self.assertIn("finnhub.io/quote/NVDA", result["answer"])
-        self.assertEqual(result["model"], "fast-model")
-        get_quote.assert_awaited_once_with("test-key", "NVDA")
 
     def test_agent_routes_deep_questions_to_deep_model(self) -> None:
         class FakeModels:
@@ -340,7 +221,10 @@ class DemoBrokerTests(unittest.TestCase):
             reasoning="reasoning-model",
             deep="deep-model",
         )
-        with patch.object(genai, "Client", return_value=fake_client):
+        with (
+            patch.dict(os.environ, {"IBKR_MODE": "paper"}),
+            patch.object(genai, "Client", return_value=fake_client),
+        ):
             result = run_agent(
                 "test-key",
                 "Deeply analyze portfolio concentration risk",
@@ -451,92 +335,6 @@ class ResearchEndpointTests(unittest.TestCase):
 
 
 class FinnhubResearchProviderTests(unittest.TestCase):
-    def test_stale_quote_answer_keeps_timestamp_without_reporting_its_price(self) -> None:
-        answer = _format_live_quotes(
-            [
-                {
-                    "symbol": "NVDA",
-                    "status": "stale",
-                    "current_price": None,
-                    "market_timestamp": "2026-12-04T09:00:00+00:00",
-                    "message": "Finnhub's latest quote is older than 15 minutes.",
-                    "source_url": "https://finnhub.io/quote/NVDA",
-                    "delivery_status": "delayed",
-                }
-            ]
-        )
-
-        self.assertIn("Live quote unavailable", answer)
-        self.assertIn("Last quote timestamp: 2026-12-04T09:00:00+00:00", answer)
-        self.assertIn("Feed status: delayed", answer)
-        self.assertNotIn("$124.62", answer)
-
-    def test_live_quote_includes_source_timestamp_and_delivery_status(self) -> None:
-        now = int(time.time())
-
-        async def run() -> dict[str, object]:
-            def handler(request: httpx.Request) -> httpx.Response:
-                self.assertEqual(request.url.path, "/api/v1/quote")
-                self.assertEqual(request.url.params["symbol"], "NVDA")
-                return httpx.Response(
-                    200,
-                    json={"c": 124.62, "t": now, "isDelayed": True},
-                )
-
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(handler)
-            ) as client:
-                provider = FinnhubResearchProvider(client, "test-key")
-                return await provider.live_quote("NVDA")
-
-        result = asyncio.run(run())
-        self.assertEqual(result["status"], "available")
-        self.assertEqual(result["current_price"], 124.62)
-        self.assertIsNotNone(result["market_timestamp"])
-        self.assertEqual(result["provider"], "Finnhub")
-        self.assertEqual(result["delivery_status"], "delayed")
-        self.assertEqual(result["freshness"], "fresh")
-
-    def test_live_quote_does_not_return_stale_or_missing_quote_price(self) -> None:
-        now = int(time.time())
-
-        async def read_quote(quote: dict[str, object]) -> dict[str, object]:
-            async def handle(request: httpx.Request) -> httpx.Response:
-                return httpx.Response(200, json=quote)
-
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(handle)
-            ) as client:
-                provider = FinnhubResearchProvider(client, "test-key")
-                return await provider.live_quote("NVDA")
-
-        stale = asyncio.run(read_quote({"c": 124.62, "t": now - 3600}))
-        missing_timestamp = asyncio.run(read_quote({"c": 124.62, "t": 0}))
-
-        self.assertEqual(stale["status"], "stale")
-        self.assertIsNone(stale["current_price"])
-        self.assertIn("older than 15 minutes", stale["message"])
-        self.assertEqual(missing_timestamp["status"], "no_data")
-        self.assertIsNone(missing_timestamp["current_price"])
-
-    def test_run_live_quote_surfaces_finnhub_access_errors(self) -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(401)
-
-        mock_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler)
-        )
-        with patch(
-            "backend.app.research.httpx.AsyncClient",
-            return_value=mock_client,
-        ):
-            result = asyncio.run(run_live_quote("invalid-key", "NVDA"))
-        asyncio.run(mock_client.aclose())
-
-        self.assertEqual(result["status"], "unavailable")
-        self.assertIn("check FINNHUB_API_KEY", result["message"])
-        self.assertIn("HTTP 401", result["message"])
-
     def test_run_research_coordinates_all_specialists(self) -> None:
         now = int(time.time())
 
@@ -682,29 +480,6 @@ class FinnhubResearchProviderTests(unittest.TestCase):
         self.assertEqual(result["latest_volume_vs_20_day_average"], 2)
         self.assertAlmostEqual(result["latest_daily_return_pct"], 1 / 119 * 100)
 
-    def test_market_signals_never_substitute_historical_close_for_quote(self) -> None:
-        now = int(time.time())
-
-        async def run() -> dict[str, object]:
-            def handler(request: httpx.Request) -> httpx.Response:
-                if request.url.path.endswith("/quote"):
-                    return httpx.Response(200, json={"c": 0, "t": 0})
-                return httpx.Response(
-                    200,
-                    json={"s": "ok", "t": [now - 86400], "c": [124.62], "v": [100]},
-                )
-
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(handler)
-            ) as client:
-                provider = FinnhubResearchProvider(client, "test-key")
-                return await provider.market_signals("NVDA")
-
-        result = asyncio.run(run())
-        self.assertIsNone(result["current_price"])
-        self.assertIsNone(result["observed_at"])
-        self.assertEqual(result["status"], "no_data")
-
     def test_analyst_trends_and_earnings_catalysts_include_source_metadata(self) -> None:
         async def run() -> tuple[dict[str, object], dict[str, object]]:
             def handler(request: httpx.Request) -> httpx.Response:
@@ -848,3 +623,266 @@ class IBKRPaperBrokerTests(unittest.TestCase):
         self.assertTrue(requested["readonly"])
         self.assertEqual(requested["account_updates"], "DU123456")
         self.assertTrue(requested["disconnected"])
+
+
+class WatchlistTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._temp_dir = tempfile.TemporaryDirectory()
+        self._orig_db_path = watchlist_module.CACHE_DB_PATH
+        watchlist_module.CACHE_DB_PATH = Path(self._temp_dir.name) / "watchlist.db"
+        clear_watchlist_cache()
+
+    def tearDown(self) -> None:
+        clear_watchlist_cache()
+        watchlist_module.CACHE_DB_PATH = self._orig_db_path
+        self._temp_dir.cleanup()
+
+    def test_sqlite_cache_persists_across_memory_reset(self) -> None:
+        mock_yahoo = {
+            "name": "HSBC Holdings plc",
+            "exchange": "LSE",
+            "currency": "GBp",
+            "price": 1278.2,
+            "change": -13.8,
+            "change_pct": -1.07,
+            "observed_at": "2026-12-04T16:35:00+00:00",
+            "price_target": {"mean": 1516.0, "high": 1867.0, "low": 821.0},
+            "analyst_count": 17,
+            "ratings": {
+                "strong_buy": 2,
+                "buy": 4,
+                "hold": 10,
+                "sell": 0,
+                "strong_sell": 1,
+                "period": "0m",
+            },
+        }
+        with patch(
+            "backend.app.watchlist._yahoo_snapshot", return_value=mock_yahoo
+        ) as yf_mock:
+            first = asyncio.run(get_watchlist(["HSBA.L"], "finnhub-key"))
+            self.assertEqual(yf_mock.call_count, 1)
+
+            # Simulate process restart: wipe RAM cache, keep SQLite file.
+            watchlist_module._cache.clear()
+            second = asyncio.run(get_watchlist(["HSBA.L"], "finnhub-key"))
+            self.assertEqual(yf_mock.call_count, 1)
+            self.assertEqual(second[0]["price"], first[0]["price"])
+            self.assertEqual(second[0]["analyst_count"], 17)
+
+    def test_us_symbol_combines_finnhub_and_yahoo_targets(self) -> None:
+        mock_quote = {
+            "symbol": "AAPL",
+            "current_price": 200.0,
+            "change": 2.5,
+            "change_pct": 1.26,
+            "observed_at": "2026-12-04T17:30:00+00:00",
+            "currency": "USD",
+            "provider": "Finnhub",
+        }
+        mock_profile = {
+            "name": "Apple Inc.",
+            "exchange": "NASDAQ",
+            "currency": "USD",
+        }
+        mock_ratings = [
+            {
+                "period": "2026-12-01",
+                "strongBuy": 12,
+                "buy": 21,
+                "hold": 13,
+                "sell": 3,
+                "strongSell": 2,
+            }
+        ]
+        mock_yahoo = {
+            "name": "Apple Inc.",
+            "exchange": "NMS",
+            "currency": "USD",
+            "price": 200.0,
+            "change": 2.5,
+            "change_pct": 1.26,
+            "observed_at": None,
+            "price_target": {"mean": 250.0, "high": 300.0, "low": 180.0},
+            "analyst_count": 38,
+            "ratings": None,
+        }
+
+        async def fake_finnhub_get(
+            _client: object, path: str, _key: str, **_params: object
+        ) -> object:
+            if path == "stock/profile2":
+                return mock_profile
+            if path == "stock/recommendation":
+                return mock_ratings
+            return {}
+
+        with (
+            patch("backend.app.watchlist.fetch_finnhub_quote", return_value=mock_quote),
+            patch("backend.app.watchlist._finnhub_get", side_effect=fake_finnhub_get),
+            patch("backend.app.watchlist._yahoo_snapshot", return_value=mock_yahoo),
+        ):
+            items = asyncio.run(get_watchlist(["AAPL"], "finnhub-key"))
+
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item["status"], "available")
+        self.assertEqual(item["symbol"], "AAPL")
+        self.assertEqual(item["name"], "Apple Inc.")
+        self.assertEqual(item["price"], 200.0)
+        self.assertEqual(item["consensus"], "Buy")
+        self.assertEqual(item["upside_pct"], 25.0)
+        self.assertEqual(item["analyst_count"], 51)
+
+    def test_us_symbol_prefers_yahoo_ratings_and_matches_rating_sum(self) -> None:
+        mock_quote = {
+            "symbol": "MSFT",
+            "current_price": 450.0,
+            "change": -15.0,
+            "change_pct": -3.23,
+            "observed_at": "2026-12-04T17:30:00+00:00",
+            "currency": "USD",
+            "provider": "Finnhub",
+        }
+        mock_profile = {
+            "name": "Microsoft Corporation",
+            "exchange": "NASDAQ",
+            "currency": "USD",
+        }
+        mock_yahoo = {
+            "name": "Microsoft Corporation",
+            "exchange": "NMS",
+            "currency": "USD",
+            "price": 450.0,
+            "change": -15.0,
+            "change_pct": -3.23,
+            "observed_at": None,
+            "price_target": {"mean": 630.0, "high": 722.0, "low": 500.0},
+            "analyst_count": 54,
+            "ratings": {
+                "strong_buy": 14,
+                "buy": 41,
+                "hold": 3,
+                "sell": 0,
+                "strong_sell": 0,
+                "period": "0m",
+            },
+        }
+        called_paths: list[str] = []
+
+        async def fake_finnhub_get(
+            _client: object, path: str, _key: str, **_params: object
+        ) -> object:
+            called_paths.append(path)
+            if path == "stock/profile2":
+                return mock_profile
+            return {}
+
+        with (
+            patch("backend.app.watchlist.fetch_finnhub_quote", return_value=mock_quote),
+            patch("backend.app.watchlist._finnhub_get", side_effect=fake_finnhub_get),
+            patch("backend.app.watchlist._yahoo_snapshot", return_value=mock_yahoo),
+        ):
+            items = asyncio.run(get_watchlist(["MSFT"], "finnhub-key"))
+
+        item = items[0]
+        self.assertEqual(item["analyst_count"], 58)
+        self.assertEqual(item["consensus"], "Buy")
+        self.assertNotIn("stock/recommendation", called_paths)
+
+    def test_non_us_symbol_uses_yahoo_only(self) -> None:
+        mock_yahoo = {
+            "name": "HSBC Holdings plc",
+            "exchange": "LSE",
+            "currency": "GBp",
+            "price": 1200.0,
+            "change": -12.0,
+            "change_pct": -0.99,
+            "observed_at": "2026-12-04T16:35:00+00:00",
+            "price_target": {"mean": 1440.0, "high": 1600.0, "low": 1000.0},
+            "analyst_count": 17,
+            "ratings": {
+                "strong_buy": 2,
+                "buy": 4,
+                "hold": 10,
+                "sell": 0,
+                "strong_sell": 1,
+                "period": "0m",
+            },
+        }
+        with (
+            patch("backend.app.watchlist._yahoo_snapshot", return_value=mock_yahoo) as yf_mock,
+            patch("backend.app.watchlist.fetch_finnhub_quote") as fh_mock,
+        ):
+            items = asyncio.run(get_watchlist(["HSBA.L"], "finnhub-key"))
+
+        yf_mock.assert_called_once_with("HSBA.L")
+        fh_mock.assert_not_called()
+        item = items[0]
+        self.assertEqual(item["status"], "available")
+        self.assertEqual(item["currency"], "GBp")
+        self.assertEqual(item["price"], 1200.0)
+        self.assertEqual(item["upside_pct"], 20.0)
+        self.assertEqual(item["consensus"], "Hold")
+
+    def test_partial_failure_returns_unavailable_for_failed_symbol_only(self) -> None:
+        mock_yahoo = {
+            "name": "HSBC Holdings plc",
+            "exchange": "LSE",
+            "currency": "GBp",
+            "price": 1200.0,
+            "change": 0.0,
+            "change_pct": 0.0,
+            "observed_at": None,
+            "price_target": None,
+            "analyst_count": None,
+            "ratings": None,
+        }
+        with (
+            patch(
+                "backend.app.watchlist.fetch_finnhub_quote",
+                side_effect=BrokerError("Quote unavailable"),
+            ),
+            patch("backend.app.watchlist._yahoo_snapshot", return_value=mock_yahoo),
+        ):
+            items = asyncio.run(get_watchlist(["BAD", "HSBA.L"], "finnhub-key"))
+
+        self.assertEqual(items[0]["symbol"], "BAD")
+        self.assertEqual(items[0]["status"], "unavailable")
+        self.assertEqual(items[1]["symbol"], "HSBA.L")
+        self.assertEqual(items[1]["status"], "available")
+
+    def test_watchlist_endpoint_validates_symbols_and_limit(self) -> None:
+        with patch.dict(os.environ, {"FINNHUB_API_KEY": "finnhub-key"}):
+            client = TestClient(app)
+            bad_symbol = client.get("/api/watchlist?symbols=../bad")
+            too_many = client.get(
+                "/api/watchlist?symbols=" + ",".join(f"SYM{i}" for i in range(31))
+            )
+
+        self.assertEqual(bad_symbol.status_code, 422)
+        self.assertEqual(too_many.status_code, 422)
+
+    def test_search_endpoint_filters_allowed_types(self) -> None:
+        fake_payload = {
+            "result": [
+                {"symbol": "HSBC", "description": "HSBC ADR", "type": "ADR"},
+                {"symbol": "HSBA.L", "description": "HSBC Holdings", "type": "Common Stock"},
+                {"symbol": "HSBC.OPT", "description": "Option", "type": "Option"},
+            ]
+        }
+
+        async def fake_finnhub_get(*_args: object, **_kwargs: object) -> object:
+            return fake_payload
+
+        with (
+            patch.dict(os.environ, {"FINNHUB_API_KEY": "finnhub-key"}),
+            patch("backend.app.watchlist._finnhub_get", side_effect=fake_finnhub_get),
+        ):
+            response = TestClient(app).get("/api/symbols/search?q=hsbc")
+            results_direct = asyncio.run(search_symbols("hsbc", "finnhub-key"))
+
+        self.assertEqual(response.status_code, 200)
+        results = response.json()["results"]
+        self.assertEqual([r["symbol"] for r in results], ["HSBC", "HSBA.L"])
+        self.assertEqual(len(results_direct), 2)

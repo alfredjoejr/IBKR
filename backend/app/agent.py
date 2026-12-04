@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import operator
 import os
-import re
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, TypedDict
 
@@ -12,19 +11,10 @@ from google.genai import types
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ValidationError
 
-from .research import _plan_symbols
-
 Route = Literal["fast", "balanced", "reasoning", "deep"]
 MAX_TOOL_ROUNDS = 4
 MAX_TOOL_CALLS = 8
 MAX_GRAPH_STEPS = 12
-LIVE_QUOTE_INTENT = re.compile(
-    r"\b(?:live|current|latest|real[- ]?time|now|today)\b.{0,50}"
-    r"\b(?:price|quote|trading|trade)\b|"
-    r"\b(?:price|quote|trading|trade)\b.{0,50}"
-    r"\b(?:live|current|latest|real[- ]?time|now|today)\b",
-    re.IGNORECASE,
-)
 
 
 class RouteDecision(BaseModel):
@@ -83,10 +73,7 @@ def build_tools() -> list[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="get_historical_bars",
-            description=(
-                "Read approximately one month of daily historical bars from the "
-                "connected paper account. Bars are unavailable in demo mode."
-            ),
+            description="Read approximately one month of daily historical bars for a stock ticker.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
@@ -101,78 +88,23 @@ def build_tools() -> list[types.Tool]:
         types.FunctionDeclaration(
             name="get_live_quote",
             description=(
-                "Retrieve a timestamped live/current stock quote from Finnhub. "
-                "Always use this for live, current, latest, or real-time price requests. "
-                "Never substitute historical bars or demo portfolio prices."
+                "Read the latest real-time market quote for a stock ticker from Finnhub, "
+                "including current price, daily change, change percent, day high/low, open, "
+                "previous close, and quote timestamp."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "symbol": types.Schema(
                         type=types.Type.STRING,
-                        description="Stock ticker symbol, for example NVDA.",
+                        description="Ticker symbol, for example MSFT or AAPL.",
                     )
                 },
                 required=["symbol"],
             ),
         ),
-        types.FunctionDeclaration(
-            name="get_live_market_research",
-            description=(
-                "Use the configured Finnhub research provider for company news, "
-                "analyst trends, and upcoming earnings catalysts. For live/current "
-                "stock prices, use get_live_quote instead."
-            ),
-            parameters=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "question": types.Schema(
-                        type=types.Type.STRING,
-                        description="The user's market research question.",
-                    )
-                },
-                required=["question"],
-            ),
-        ),
     ]
     return [types.Tool(function_declarations=declarations)]
-
-
-def _format_live_quotes(quotes: list[dict[str, Any]]) -> str:
-    answers = []
-    for quote in quotes:
-        symbol = quote["symbol"]
-        if quote.get("status") == "available":
-            delivery_status = quote.get(
-                "delivery_status",
-                "real-time/delayed status not specified by Finnhub",
-            )
-            answers.append(
-                f"{symbol}: ${quote['current_price']:.2f} USD as of "
-                f"{quote['market_timestamp']} (Finnhub; {delivery_status}). "
-                f"Source: {quote['source_url']}"
-            )
-            continue
-        message = quote.get("message") or "Finnhub returned no usable live quote."
-        source = quote.get("source_url")
-        source_text = f" Source: {source}" if source else ""
-        market_timestamp = quote.get("market_timestamp")
-        timestamp_text = (
-            f" Last quote timestamp: {market_timestamp}."
-            if market_timestamp
-            else ""
-        )
-        delivery_status = quote.get("delivery_status")
-        delivery_text = (
-            f" Feed status: {delivery_status}."
-            if delivery_status and delivery_status != "not specified by Finnhub"
-            else ""
-        )
-        answers.append(
-            f"{symbol}: Live quote unavailable. {message} No historical or demo "
-            f"price was substituted.{timestamp_text}{delivery_text}{source_text}"
-        )
-    return "\n".join(answers)
 
 
 def build_agent_graph(
@@ -224,27 +156,6 @@ def build_agent_graph(
         }
 
     def generate(state: AgentState) -> dict[str, Any]:
-        data_mode = getattr(portfolio, "mode", "unknown")
-        if data_mode == "demo":
-            mode_guidance = (
-                "The portfolio is in DEMO mode. Every account, position, and price value "
-                "from its tools is simulated sample data, not a live or current market fact. "
-                "Demo position market prices and values are omitted from the assistant's "
-                "tools. Never use a demo value to answer a quote or current-price request. "
-                "Historical bars are unavailable in demo mode. For live quotes, news, analyst "
-                "ratings, or catalysts, use the relevant Finnhub research tool. For live, "
-                "current, latest, or real-time price requests, always call get_live_quote "
-                "before answering; never use historical bars or demo values as a fallback. "
-                "If the quote is unavailable or stale, say so and provide no current price."
-            )
-        else:
-            mode_guidance = (
-                "The portfolio is connected to an IBKR paper account. Treat broker position "
-                "prices as account data, not as a timestamped live quote. For live quotes, "
-                "always use get_live_quote, not historical bars. Use the Finnhub research "
-                "tool for news, ratings, or catalysts and clearly report unavailable or "
-                "no-data results."
-            )
         response = client.models.generate_content(
             model=state["model"],
             contents=state["contents"],
@@ -253,18 +164,16 @@ def build_agent_graph(
                 temperature=0.2,
                 max_output_tokens=1024,
                 system_instruction=(
-                    "You are a read-only portfolio assistant. Use only account data "
-                    "returned by the supplied read-only tools. Do not invent prices, "
-                    "balances, performance, or missing values. State when data is "
-                    "unavailable and include its currency and timeframe when relevant. "
-                    "Be concise: summarize historical periods with the date range and "
-                    "overall movement instead of listing every bar, unless exact bars "
-                    "are explicitly requested. If giving exact bars, label their source "
-                    "and data mode. For live research, cite the provider and mention "
-                    "stale or unavailable sections. "
-                    f"{mode_guidance} "
-                    "You are not a financial adviser: do not recommend buying or selling "
-                    "securities, and do not claim to place orders."
+                    "You are a read-only portfolio and market assistant. Use only data "
+                    "returned by the supplied read-only tools. Use get_live_quote for "
+                    "current or real-time stock prices, and use account tools for "
+                    "balances, positions, and historical bars. Do not invent prices, "
+                    "balances, performance, or missing values. Always include the "
+                    "currency and exact quote timestamp (converting to the user's "
+                    "requested timezone if asked) when reporting prices. State clearly "
+                    "when data is unavailable. Be concise. You are not a financial "
+                    "adviser: do not recommend buying or selling securities, and do not "
+                    "claim to place orders."
                 ),
             ),
         )
@@ -340,41 +249,8 @@ def run_agent(
     portfolio: Any,
     settings: ModelSettings | None = None,
 ) -> dict[str, str]:
-    selected_settings = settings or ModelSettings.from_env()
     with genai.Client(api_key=api_key) as client:
-        if LIVE_QUOTE_INTENT.search(question):
-            symbols = _plan_symbols(client, question)
-            if not symbols:
-                return {
-                    "answer": (
-                        "I couldn't identify a stock ticker for a live quote. Include "
-                        "the ticker symbol; no historical or demo price is used as a "
-                        "live-price substitute."
-                    ),
-                    "model": selected_settings.fast,
-                    "route": "fast",
-                }
-
-            async def read_quotes() -> list[dict[str, Any]]:
-                return list(
-                    await asyncio.gather(
-                        *(
-                            portfolio.execute_read_tool(
-                                "get_live_quote",
-                                {"symbol": symbol},
-                            )
-                            for symbol in symbols
-                        )
-                    )
-                )
-
-            return {
-                "answer": _format_live_quotes(asyncio.run(read_quotes())),
-                "model": selected_settings.fast,
-                "route": "fast",
-            }
-
-        graph = build_agent_graph(client, portfolio, selected_settings)
+        graph = build_agent_graph(client, portfolio, settings or ModelSettings.from_env())
         state = graph.invoke(
             {
                 "question": question,

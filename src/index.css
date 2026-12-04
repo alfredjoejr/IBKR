@@ -1,25 +1,33 @@
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
 :root {
-  font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  color: #f3f4fb;
-  background: #101117;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #e5e7eb;
+  background: #131722;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  font-optical-sizing: auto;
   font-weight: 400;
 
-  --surface: rgba(31, 33, 45, 0.72);
-  --surface-strong: rgba(35, 37, 51, 0.86);
-  --stroke: rgba(255, 255, 255, 0.075);
-  --text: #f3f4fb;
-  --muted: #8d90a3;
-  --subtle: #65697c;
-  --purple: #a394ff;
-  --green: #64dca2;
-  --red: #fb8e9a;
+  --bg: #131722;
+  --surface: #1b1f2a;
+  --surface-elevated: #222736;
+  --surface-hover: #262c3d;
+  --stroke: #2a2f3d;
+  --stroke-strong: #363c4e;
+  --text: #e5e7eb;
+  --text-strong: #f3f4f6;
+  --muted: #8b93a7;
+  --subtle: #6b7280;
+  --accent: #2962ff;
+  --accent-hover: #1e53e5;
+  --accent-soft: rgba(41, 98, 255, 0.14);
+  --accent-text: #60a5fa;
+  --green: #26a69a;
+  --red: #f23645;
 }
 
 * {
@@ -30,10 +38,8 @@ body {
   min-width: 360px;
   min-height: 100vh;
   margin: 0;
-  background:
-    radial-gradient(ellipse at 68% -12%, rgba(107, 92, 207, 0.17), transparent 37%),
-    radial-gradient(ellipse at 0% 85%, rgba(51, 109, 128, 0.08), transparent 38%),
-    #101117;
+  background: var(--bg);
+  color: var(--text);
 }
 
 button,
@@ -47,5 +53,5 @@ button {
 
 ::selection {
   color: #fff;
-  background: rgba(145, 127, 255, 0.45);
+  background: rgba(41, 98, 255, 0.4);
 }

@@ -14,8 +14,11 @@ from google.genai.errors import APIError
 from pydantic import BaseModel, Field, field_validator
 
 from .agent import run_agent
-from .providers import BrokerError, DemoBroker, IBKRPaperBroker
-from .research import MAX_SYMBOLS, run_live_quote, run_research
+from .providers import BrokerError, IBKRPaperBroker, fetch_finnhub_quote
+from .research import MAX_SYMBOLS, run_research
+from .watchlist import get_watchlist, search_symbols
+
+WATCHLIST_SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")
 
 load_dotenv()
 
@@ -54,25 +57,48 @@ class ResearchRequest(BaseModel):
 
 class PortfolioService:
     def __init__(self) -> None:
-        mode = os.getenv("IBKR_MODE", "demo").strip().lower()
-        if mode not in {"demo", "paper"}:
-            raise RuntimeError("IBKR_MODE must be either 'demo' or 'paper'.")
+        mode = os.getenv("IBKR_MODE", "paper").strip().lower()
+        if mode != "paper":
+            raise RuntimeError("IBKR_MODE must be 'paper'. Demo mode has been removed.")
         self.mode = mode
-        self.broker = (
-            DemoBroker()
-            if mode == "demo"
-            else IBKRPaperBroker(
-                host=os.getenv("IBKR_HOST", "127.0.0.1"),
-                port=int(os.getenv("IBKR_PORT", "7497")),
-                client_id=int(os.getenv("IBKR_CLIENT_ID", "19")),
-            )
+        self.finnhub_api_key = os.getenv("FINNHUB_API_KEY", "").strip()
+        self.broker = IBKRPaperBroker(
+            host=os.getenv("IBKR_HOST", "127.0.0.1"),
+            port=int(os.getenv("IBKR_PORT", "7497")),
+            client_id=int(os.getenv("IBKR_CLIENT_ID", "19")),
         )
+
+    async def _enrich_positions_with_live_quotes(
+        self, positions: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if not self.finnhub_api_key or not positions:
+            return positions
+
+        async def enrich(position: dict[str, Any]) -> dict[str, Any]:
+            try:
+                quote = await fetch_finnhub_quote(position["symbol"], self.finnhub_api_key)
+            except BrokerError:
+                return position
+            updated = dict(position)
+            updated["market_price"] = quote["current_price"]
+            updated["market_value"] = quote["current_price"] * float(position["quantity"])
+            if quote["change_pct"] is not None:
+                updated["change_pct"] = quote["change_pct"]
+            if updated["avg_cost"] is not None and updated["unrealized_pnl"] is None:
+                updated["unrealized_pnl"] = (
+                    quote["current_price"] - float(updated["avg_cost"])
+                ) * float(position["quantity"])
+            return updated
+
+        enriched = list(await asyncio.gather(*(enrich(pos) for pos in positions)))
+        return sorted(enriched, key=lambda item: item["market_value"] or 0, reverse=True)
 
     async def dashboard(self) -> dict[str, Any]:
         account, positions = await asyncio.gather(
             self.broker.get_account_summary(),
             self.broker.get_positions(),
         )
+        positions = await self._enrich_positions_with_live_quotes(positions)
         symbol = positions[0]["symbol"] if positions else "SPY"
         return {
             "mode": self.mode,
@@ -84,108 +110,21 @@ class PortfolioService:
 
     async def execute_read_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "get_account_summary":
-            return self._with_provenance(await self.broker.get_account_summary())
+            return await self.broker.get_account_summary()
         if name == "get_positions":
             positions = await self.broker.get_positions()
-            if self.mode == "demo":
-                simulated_market_fields = {
-                    "market_price",
-                    "market_value",
-                    "unrealized_pnl",
-                    "change_pct",
-                }
-                positions = [
-                    {
-                        key: value
-                        for key, value in position.items()
-                        if key not in simulated_market_fields
-                    }
-                    for position in positions
-                ]
-            return self._with_provenance({"positions": positions})
+            return {"positions": await self._enrich_positions_with_live_quotes(positions)}
         if name == "get_historical_bars":
             symbol = arguments.get("symbol", "")
             if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z0-9.]{1,10}", symbol):
                 raise ValueError("Provide a valid ticker symbol.")
-            if self.mode == "demo":
-                return {
-                    "symbol": symbol.upper(),
-                    "status": "unavailable",
-                    "message": "Historical market data is unavailable in demo mode.",
-                    **self._provenance(),
-                }
-            return self._with_provenance(
-                {
-                    "symbol": symbol.upper(),
-                    "bars": await self.broker.get_history(symbol),
-                }
-            )
+            return {"symbol": symbol.upper(), "bars": await self.broker.get_history(symbol)}
         if name == "get_live_quote":
             symbol = arguments.get("symbol", "")
-            if not isinstance(symbol, str) or not re.fullmatch(
-                r"[A-Za-z][A-Za-z0-9.-]{0,9}", symbol
-            ):
-                raise ValueError("Provide a valid stock ticker symbol.")
-            return await run_live_quote(
-                os.getenv("FINNHUB_API_KEY", "").strip(),
-                symbol,
-            )
-        if name == "get_live_market_research":
-            question = arguments.get("question", "")
-            if not isinstance(question, str) or not question.strip():
-                raise ValueError("Provide a market research question.")
-            google_api_key = os.getenv("GOOGLE_API_KEY", "").strip()
-            finnhub_api_key = os.getenv("FINNHUB_API_KEY", "").strip()
-            if not google_api_key or not finnhub_api_key:
-                missing = [
-                    name
-                    for name, value in (
-                        ("GOOGLE_API_KEY", google_api_key),
-                        ("FINNHUB_API_KEY", finnhub_api_key),
-                    )
-                    if not value
-                ]
-                return {
-                    "status": "unavailable",
-                    "message": (
-                        "Live market research is not configured; missing "
-                        + " and ".join(missing)
-                        + "."
-                    ),
-                    "data_provenance": "No live market data retrieved.",
-                }
-            research = await run_research(
-                google_api_key,
-                finnhub_api_key,
-                question.strip(),
-            )
-            has_available_data = any(
-                item.get("status") == "available"
-                for section in research["sections"].values()
-                for item in section
-            )
-            return {
-                "status": "available" if has_available_data else "unavailable",
-                "data_provenance": "Live research from Finnhub; see per-section sources and freshness.",
-                "summary": research["summary"],
-                "symbols": research["symbols"],
-                "sections": research["sections"],
-            }
+            if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,10}", symbol):
+                raise ValueError("Provide a valid ticker symbol.")
+            return await fetch_finnhub_quote(symbol, self.finnhub_api_key)
         raise ValueError("The requested tool is not available.")
-
-    def _provenance(self) -> dict[str, str]:
-        if self.mode == "demo":
-            return {
-                "data_mode": "demo",
-                "data_provenance": "Simulated demo portfolio data; not live market data.",
-            }
-        return {
-            "data_mode": "paper",
-            "data_provenance": "IBKR paper account data.",
-        }
-
-    def _with_provenance(self, data: dict[str, Any]) -> dict[str, Any]:
-        return {**data, **self._provenance()}
 
 
 @asynccontextmanager
@@ -212,7 +151,7 @@ def service() -> PortfolioService:
 
 @app.get("/api/health")
 async def health() -> dict[str, str]:
-    mode = os.getenv("IBKR_MODE", "demo").strip().lower()
+    mode = os.getenv("IBKR_MODE", "paper").strip().lower()
     return {"status": "ok", "mode": mode}
 
 
@@ -231,6 +170,71 @@ async def market_history(symbol: str) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail="Provide a valid ticker symbol.")
     try:
         return {"symbol": symbol.upper(), "bars": await service().broker.get_history(symbol)}
+    except BrokerError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/market/{symbol}/quote")
+async def market_quote(symbol: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[A-Za-z0-9.-]{1,10}", symbol):
+        raise HTTPException(status_code=422, detail="Provide a valid ticker symbol.")
+    api_key = os.getenv("FINNHUB_API_KEY", "").strip()
+    try:
+        return await fetch_finnhub_quote(symbol, api_key)
+    except BrokerError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/watchlist")
+async def watchlist(symbols: str = "") -> dict[str, Any]:
+    api_key = os.getenv("FINNHUB_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Live quotes require FINNHUB_API_KEY in the backend .env file.",
+        )
+
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for raw in symbols.split(","):
+        cleaned = raw.strip().upper()
+        if not cleaned:
+            continue
+        if not WATCHLIST_SYMBOL_PATTERN.fullmatch(cleaned):
+            raise HTTPException(
+                status_code=422, detail=f"Invalid ticker symbol: {cleaned}"
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            parsed.append(cleaned)
+
+    if not parsed or len(parsed) > 30:
+        raise HTTPException(
+            status_code=422, detail="Provide between 1 and 30 ticker symbols."
+        )
+
+    items = await get_watchlist(parsed, api_key)
+    return {
+        "items": items,
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/symbols/search")
+async def symbols_search(q: str = "") -> dict[str, Any]:
+    query = q.strip()
+    if not 1 <= len(query) <= 40:
+        raise HTTPException(
+            status_code=422, detail="Search query must be between 1 and 40 characters."
+        )
+    api_key = os.getenv("FINNHUB_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Symbol search requires FINNHUB_API_KEY in the backend .env file.",
+        )
+    try:
+        return {"results": await search_symbols(query, api_key)}
     except BrokerError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 

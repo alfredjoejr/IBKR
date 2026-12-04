@@ -15,6 +15,7 @@ dist-ssr
 .venv
 __pycache__/
 *.py[cod]
+backend/.cache/
 
 # Editor directories and files
 .vscode/*

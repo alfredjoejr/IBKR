@@ -24,7 +24,7 @@ export type HistoryPoint = {
 }
 
 export type DashboardData = {
-  mode: 'demo' | 'paper'
+  mode: 'paper'
   last_updated: string
   account: AccountSummary
   positions: Position[]
@@ -153,6 +153,58 @@ export function askAssistant(question: string) {
     method: 'POST',
     body: JSON.stringify({ question }),
   })
+}
+
+export type WatchlistRatings = {
+  strong_buy: number
+  buy: number
+  hold: number
+  sell: number
+  strong_sell: number
+  period: string | null
+}
+
+export type WatchlistPriceTarget = {
+  mean: number
+  high: number | null
+  low: number | null
+}
+
+export type WatchlistItem = {
+  symbol: string
+  name: string | null
+  exchange: string | null
+  currency: string | null
+  price: number | null
+  change: number | null
+  change_pct: number | null
+  observed_at: string | null
+  price_target: WatchlistPriceTarget | null
+  upside_pct: number | null
+  analyst_count: number | null
+  ratings: WatchlistRatings | null
+  consensus: 'Strong Buy' | 'Buy' | 'Hold' | 'Sell' | 'Strong Sell' | null
+  status: 'available' | 'unavailable'
+  error?: string
+}
+
+export type SymbolSearchResult = {
+  symbol: string
+  description: string
+  type: string
+}
+
+export function getWatchlist(symbols: string[]) {
+  const encoded = encodeURIComponent(symbols.join(','))
+  return request<{ items: WatchlistItem[]; retrieved_at: string }>(
+    `/api/watchlist?symbols=${encoded}`,
+  )
+}
+
+export function searchSymbols(query: string) {
+  return request<{ results: SymbolSearchResult[] }>(
+    `/api/symbols/search?q=${encodeURIComponent(query)}`,
+  )
 }
 
 export function getResearch(question: string) {
