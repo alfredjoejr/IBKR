@@ -17,7 +17,7 @@ if (Test-Path $venvPython) {
     $pythonPath = $pythonCommand.Source
 }
 
-& $pythonPath -c 'import fastapi, google.genai, langgraph'
+& $pythonPath -c 'import fastapi, google.genai, langgraph, uvicorn'
 if ($LASTEXITCODE -ne 0) {
     throw "Backend dependencies are missing for '$pythonPath'. Run python -m pip install -r backend\requirements.txt first."
 }
@@ -62,3 +62,29 @@ try {
 Write-Host "Opened backend PowerShell window (process $($backendWindow.Id)); API health: http://127.0.0.1:8000/api/health"
 Write-Host "Opened frontend PowerShell window (process $($frontendWindow.Id)); use the Vite URL printed there."
 Write-Host 'A 404 at http://127.0.0.1:8000/ is expected; the backend serves /api routes.'
+
+$backendReady = $false
+$backendDeadline = [DateTime]::UtcNow.AddSeconds(30)
+while ([DateTime]::UtcNow -lt $backendDeadline) {
+    try {
+        $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/health' -TimeoutSec 2 -ErrorAction Stop
+        if ($health.status -eq 'ok') {
+            $backendReady = $true
+            break
+        }
+    } catch [System.Net.Http.HttpRequestException] {
+        # The backend may still be starting.
+    } catch [System.Threading.Tasks.TaskCanceledException] {
+        # The backend may still be starting.
+    } catch [System.Net.WebException] {
+        # Windows PowerShell reports connection failures as WebException.
+    }
+
+    Start-Sleep -Milliseconds 500
+}
+
+if (-not $backendReady) {
+    throw "Backend did not become ready at http://127.0.0.1:8000/api/health within 30 seconds. Inspect backend PowerShell window (process $($backendWindow.Id)) for the startup error."
+}
+
+Write-Host 'Backend is ready at http://127.0.0.1:8000/api/health.'
