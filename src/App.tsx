@@ -3,6 +3,7 @@ import type { FormEvent } from 'react'
 import {
   ArrowDownRight,
   ArrowUpRight,
+  BarChart3,
   Bot,
   ChevronDown,
   CircleHelp,
@@ -17,6 +18,7 @@ import {
   Wallet,
 } from 'lucide-react'
 import './App.css'
+import MarketResearch from './MarketResearch'
 import {
   askAssistant,
   getDashboard,
@@ -25,7 +27,7 @@ import {
   type HistoryPoint,
 } from './api'
 
-type View = 'overview' | 'holdings' | 'assistant'
+type View = 'overview' | 'holdings' | 'assistant' | 'research'
 
 const currency = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -225,6 +227,7 @@ function App() {
   const navItems: { id: View; label: string; icon: typeof LayoutDashboard }[] = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'holdings', label: 'Holdings', icon: Wallet },
+    { id: 'research', label: 'Market research', icon: BarChart3 },
     { id: 'assistant', label: 'AI assistant', icon: MessageSquareText },
   ]
 
@@ -233,7 +236,9 @@ function App() {
       ? 'Overview'
       : view === 'holdings'
         ? 'Holdings'
-        : 'AI assistant'
+        : view === 'assistant'
+          ? 'AI assistant'
+          : 'Market research'
 
   return (
     <div className="app-shell">
@@ -310,33 +315,39 @@ function App() {
           </div>
           <div className="topbar-actions">
             <div
-              className={`mode-badge ${dashboard?.mode === 'paper' ? 'paper' : ''} ${!dashboard && !loading ? 'offline' : ''}`}
+              className={`mode-badge ${view === 'research' ? '' : dashboard?.mode === 'paper' ? 'paper' : ''} ${view !== 'research' && !dashboard && !loading ? 'offline' : ''}`}
             >
               <span className="status-dot" />
-              {dashboard?.mode === 'paper'
-                ? 'Paper account'
-                : dashboard
-                  ? 'Demo data'
-                  : loading
-                    ? 'Connecting'
-                    : 'Unavailable'}
+              {view === 'research'
+                ? 'Sample preview'
+                : dashboard?.mode === 'paper'
+                  ? 'Paper account'
+                  : dashboard
+                    ? 'Demo data'
+                    : loading
+                      ? 'Connecting'
+                      : 'Unavailable'}
             </div>
-            <button
-              className="icon-button refresh-button"
-              onClick={() => void loadDashboard()}
-              aria-label="Refresh account data"
-              title="Refresh"
-              type="button"
-            >
-              <RefreshCw size={16} className={loading ? 'spinning' : ''} />
-            </button>
+            {view !== 'research' && (
+              <button
+                className="icon-button refresh-button"
+                onClick={() => void loadDashboard()}
+                aria-label="Refresh account data"
+                title="Refresh"
+                type="button"
+              >
+                <RefreshCw size={16} className={loading ? 'spinning' : ''} />
+              </button>
+            )}
             <div className="date-label">
               <span className="date-dot" />
-              {dashboard
-                ? `Updated ${dashboard.last_updated}`
-                : loading
-                  ? 'Connecting'
-                  : 'Offline'}
+              {view === 'research'
+                ? 'Not connected to market data'
+                : dashboard
+                  ? `Updated ${dashboard.last_updated}`
+                  : loading
+                    ? 'Connecting'
+                    : 'Offline'}
             </div>
           </div>
         </header>
@@ -353,35 +364,43 @@ function App() {
 
           <section className="page-heading">
             <div>
-              <div className="eyebrow">YOUR ACCOUNT</div>
+              <div className="eyebrow">
+                {view === 'research' ? 'MARKET CONTEXT' : 'YOUR ACCOUNT'}
+              </div>
               <h1>{title}</h1>
               <p>
-                {view === 'assistant'
-                  ? 'Explore your portfolio with Gemini.'
-                  : 'A clear view of your investments.'}
+                {view === 'research'
+                  ? 'A prompt-first workspace for sourced, timestamped market context.'
+                  : view === 'assistant'
+                    ? 'Explore your portfolio with Gemini.'
+                    : 'A clear view of your investments.'}
               </p>
             </div>
-            <div className="heading-actions">
-              <button
-                className="button button-quiet"
-                onClick={() => setView('assistant')}
-                type="button"
-              >
-                <Bot size={16} />
-                Ask AI
-              </button>
-              <button
-                className="button button-primary"
-                onClick={() => void loadDashboard()}
-                type="button"
-              >
-                <RefreshCw size={15} className={loading ? 'spinning' : ''} />
-                Refresh data
-              </button>
-            </div>
+            {view !== 'research' && (
+              <div className="heading-actions">
+                <button
+                  className="button button-quiet"
+                  onClick={() => setView('assistant')}
+                  type="button"
+                >
+                  <Bot size={16} />
+                  Ask AI
+                </button>
+                <button
+                  className="button button-primary"
+                  onClick={() => void loadDashboard()}
+                  type="button"
+                >
+                  <RefreshCw size={15} className={loading ? 'spinning' : ''} />
+                  Refresh data
+                </button>
+              </div>
+            )}
           </section>
 
-          {view === 'assistant' ? (
+          {view === 'research' ? (
+            <MarketResearch />
+          ) : view === 'assistant' ? (
             <section className="assistant-layout glass-panel">
               <div className="assistant-intro">
                 <div className="assistant-icon">
