@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from google import genai
 from google.genai import types
 
-from backend.app.agent import ModelSettings, RouteDecision, run_agent
+from backend.app.agent import ModelSettings, RouteDecision, _format_live_quotes, run_agent
 from backend.app.main import PortfolioService, app
 from backend.app.providers import DemoBroker, IBKRPaperBroker
 from backend.app.research import (
@@ -19,6 +19,7 @@ from backend.app.research import (
     ResearchProviderError,
     _collect,
     _normalize_symbols,
+    run_live_quote,
     run_research,
 )
 
@@ -52,6 +53,49 @@ class DemoBrokerTests(unittest.TestCase):
         self.assertEqual(history["status"], "unavailable")
         self.assertEqual(history["symbol"], "NVDA")
         self.assertNotIn("bars", history)
+
+    def test_live_quote_tool_reports_missing_key_and_rejects_invalid_ticker(self) -> None:
+        service = PortfolioService()
+        with patch.dict(os.environ, {}, clear=True):
+            result = asyncio.run(
+                service.execute_read_tool("get_live_quote", {"symbol": "NVDA"})
+            )
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("FINNHUB_API_KEY", result["message"])
+        self.assertIsNone(result["current_price"])
+        self.assertIsNone(result["market_timestamp"])
+
+        with self.assertRaises(ValueError):
+            asyncio.run(
+                service.execute_read_tool(
+                    "get_live_quote",
+                    {"symbol": "../account"},
+                )
+            )
+
+    def test_live_quote_tool_uses_configured_finnhub_key(self) -> None:
+        service = PortfolioService()
+        quote = {
+            "symbol": "NVDA",
+            "status": "available",
+            "current_price": 120.5,
+            "market_timestamp": "2026-12-04T09:00:00+00:00",
+            "provider": "Finnhub",
+        }
+        with (
+            patch.dict(os.environ, {"FINNHUB_API_KEY": "configured-key"}, clear=True),
+            patch(
+                "backend.app.main.run_live_quote",
+                new_callable=AsyncMock,
+                return_value=quote,
+            ) as run,
+        ):
+            result = asyncio.run(
+                service.execute_read_tool("get_live_quote", {"symbol": "NVDA"})
+            )
+
+        self.assertEqual(result, quote)
+        run.assert_awaited_once_with("configured-key", "NVDA")
 
     def test_live_research_tool_reports_missing_provider_configuration(self) -> None:
         service = PortfolioService()
@@ -190,6 +234,7 @@ class DemoBrokerTests(unittest.TestCase):
         self.assertIn("simulated sample data", system_instruction)
         self.assertIn("Historical bars are unavailable in demo mode", system_instruction)
         self.assertIn("summarize historical periods", system_instruction)
+        self.assertIn("always call get_live_quote", system_instruction)
         declarations = [
             declaration.name
             for tool in tool_config.tools
@@ -201,9 +246,57 @@ class DemoBrokerTests(unittest.TestCase):
                 "get_account_summary",
                 "get_positions",
                 "get_historical_bars",
+                "get_live_quote",
                 "get_live_market_research",
             ],
         )
+
+    def test_live_price_question_uses_quote_without_historical_fallback(self) -> None:
+        class FakeClient:
+            def __enter__(self) -> "FakeClient":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+        service = PortfolioService()
+        quote = {
+            "symbol": "NVDA",
+            "status": "available",
+            "current_price": 124.62,
+            "market_timestamp": "2026-12-04T09:00:00+00:00",
+            "provider": "Finnhub",
+            "source_url": "https://finnhub.io/quote/NVDA",
+            "delivery_status": "not specified by Finnhub",
+        }
+        with (
+            patch.dict(os.environ, {"FINNHUB_API_KEY": "test-key"}, clear=True),
+            patch.object(genai, "Client", return_value=FakeClient()),
+            patch("backend.app.agent._plan_symbols", return_value=["NVDA"]),
+            patch(
+                "backend.app.main.run_live_quote",
+                new_callable=AsyncMock,
+                return_value=quote,
+            ) as get_quote,
+        ):
+            result = run_agent(
+                "test-key",
+                "whats the live price of NVDA",
+                service,
+                settings=ModelSettings(
+                    router="router-model",
+                    fast="fast-model",
+                    balanced="balanced-model",
+                    reasoning="reasoning-model",
+                    deep="deep-model",
+                ),
+            )
+
+        self.assertIn("$124.62 USD", result["answer"])
+        self.assertIn("2026-12-04T09:00:00+00:00", result["answer"])
+        self.assertIn("finnhub.io/quote/NVDA", result["answer"])
+        self.assertEqual(result["model"], "fast-model")
+        get_quote.assert_awaited_once_with("test-key", "NVDA")
 
     def test_agent_routes_deep_questions_to_deep_model(self) -> None:
         class FakeModels:
@@ -358,6 +451,92 @@ class ResearchEndpointTests(unittest.TestCase):
 
 
 class FinnhubResearchProviderTests(unittest.TestCase):
+    def test_stale_quote_answer_keeps_timestamp_without_reporting_its_price(self) -> None:
+        answer = _format_live_quotes(
+            [
+                {
+                    "symbol": "NVDA",
+                    "status": "stale",
+                    "current_price": None,
+                    "market_timestamp": "2026-12-04T09:00:00+00:00",
+                    "message": "Finnhub's latest quote is older than 15 minutes.",
+                    "source_url": "https://finnhub.io/quote/NVDA",
+                    "delivery_status": "delayed",
+                }
+            ]
+        )
+
+        self.assertIn("Live quote unavailable", answer)
+        self.assertIn("Last quote timestamp: 2026-12-04T09:00:00+00:00", answer)
+        self.assertIn("Feed status: delayed", answer)
+        self.assertNotIn("$124.62", answer)
+
+    def test_live_quote_includes_source_timestamp_and_delivery_status(self) -> None:
+        now = int(time.time())
+
+        async def run() -> dict[str, object]:
+            def handler(request: httpx.Request) -> httpx.Response:
+                self.assertEqual(request.url.path, "/api/v1/quote")
+                self.assertEqual(request.url.params["symbol"], "NVDA")
+                return httpx.Response(
+                    200,
+                    json={"c": 124.62, "t": now, "isDelayed": True},
+                )
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                provider = FinnhubResearchProvider(client, "test-key")
+                return await provider.live_quote("NVDA")
+
+        result = asyncio.run(run())
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["current_price"], 124.62)
+        self.assertIsNotNone(result["market_timestamp"])
+        self.assertEqual(result["provider"], "Finnhub")
+        self.assertEqual(result["delivery_status"], "delayed")
+        self.assertEqual(result["freshness"], "fresh")
+
+    def test_live_quote_does_not_return_stale_or_missing_quote_price(self) -> None:
+        now = int(time.time())
+
+        async def read_quote(quote: dict[str, object]) -> dict[str, object]:
+            async def handle(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, json=quote)
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handle)
+            ) as client:
+                provider = FinnhubResearchProvider(client, "test-key")
+                return await provider.live_quote("NVDA")
+
+        stale = asyncio.run(read_quote({"c": 124.62, "t": now - 3600}))
+        missing_timestamp = asyncio.run(read_quote({"c": 124.62, "t": 0}))
+
+        self.assertEqual(stale["status"], "stale")
+        self.assertIsNone(stale["current_price"])
+        self.assertIn("older than 15 minutes", stale["message"])
+        self.assertEqual(missing_timestamp["status"], "no_data")
+        self.assertIsNone(missing_timestamp["current_price"])
+
+    def test_run_live_quote_surfaces_finnhub_access_errors(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(401)
+
+        mock_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        with patch(
+            "backend.app.research.httpx.AsyncClient",
+            return_value=mock_client,
+        ):
+            result = asyncio.run(run_live_quote("invalid-key", "NVDA"))
+        asyncio.run(mock_client.aclose())
+
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("check FINNHUB_API_KEY", result["message"])
+        self.assertIn("HTTP 401", result["message"])
+
     def test_run_research_coordinates_all_specialists(self) -> None:
         now = int(time.time())
 
@@ -502,6 +681,29 @@ class FinnhubResearchProviderTests(unittest.TestCase):
         self.assertEqual(result["status"], "available")
         self.assertEqual(result["latest_volume_vs_20_day_average"], 2)
         self.assertAlmostEqual(result["latest_daily_return_pct"], 1 / 119 * 100)
+
+    def test_market_signals_never_substitute_historical_close_for_quote(self) -> None:
+        now = int(time.time())
+
+        async def run() -> dict[str, object]:
+            def handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/quote"):
+                    return httpx.Response(200, json={"c": 0, "t": 0})
+                return httpx.Response(
+                    200,
+                    json={"s": "ok", "t": [now - 86400], "c": [124.62], "v": [100]},
+                )
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                provider = FinnhubResearchProvider(client, "test-key")
+                return await provider.market_signals("NVDA")
+
+        result = asyncio.run(run())
+        self.assertIsNone(result["current_price"])
+        self.assertIsNone(result["observed_at"])
+        self.assertEqual(result["status"], "no_data")
 
     def test_analyst_trends_and_earnings_catalysts_include_source_metadata(self) -> None:
         async def run() -> tuple[dict[str, object], dict[str, object]]:
