@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import { LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
 import {
+  getSavedWatchlistSymbols,
   getWatchlist,
+  saveWatchlistSymbols,
   searchSymbols,
   type SymbolSearchResult,
   type WatchlistItem,
@@ -164,6 +166,26 @@ function Watchlist() {
   const searchRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
+    let active = true
+    getSavedWatchlistSymbols()
+      .then((data) => {
+        if (active && Array.isArray(data.symbols) && data.symbols.length > 0) {
+          setSymbols((current) =>
+            JSON.stringify(current) === JSON.stringify(data.symbols)
+              ? current
+              : data.symbols,
+          )
+        }
+      })
+      .catch(() => {
+        // fallback to localStorage symbols when offline or unconfigured
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(symbols))
     } catch {
@@ -264,9 +286,11 @@ function Watchlist() {
   function addSymbol(rawSymbol: string) {
     const normalized = rawSymbol.trim().toUpperCase()
     if (!normalized) return
-    setSymbols((current) =>
-      current.includes(normalized) ? current : [...current, normalized],
-    )
+    if (!symbols.includes(normalized)) {
+      const next = [...symbols, normalized]
+      setSymbols(next)
+      void saveWatchlistSymbols(next).catch(() => {})
+    }
     setQuery('')
     setResults([])
     setDropdownOpen(false)
@@ -278,6 +302,9 @@ function Watchlist() {
     setSymbols(next)
     setItems((current) => current.filter((item) => item.symbol !== symbol))
     if (next.length === 0) setLoading(false)
+    if (next.length > 0) {
+      void saveWatchlistSymbols(next).catch(() => {})
+    }
   }
 
   function handleSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {

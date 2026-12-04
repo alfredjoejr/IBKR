@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
+import type { Session } from '@supabase/supabase-js'
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -9,6 +10,7 @@ import {
   CircleHelp,
   LayoutDashboard,
   LoaderCircle,
+  LogOut,
   MessageSquareText,
   RefreshCw,
   Search,
@@ -16,8 +18,10 @@ import {
   Wallet,
 } from 'lucide-react'
 import './App.css'
+import LoginPage from './LoginPage'
 import MarketResearch from './MarketResearch'
 import Watchlist from './Watchlist'
+import { supabase } from './lib/supabase'
 import {
   askAssistant,
   getDashboard,
@@ -48,6 +52,8 @@ function formatSigned(value: number) {
 }
 
 function App() {
+  const [session, setSession] = useState<Session | null>(null)
+  const [authLoading, setAuthLoading] = useState(Boolean(supabase))
   const [dashboard, setDashboard] = useState<DashboardData | null>(null)
   const [view, setView] = useState<View>('overview')
   const [loading, setLoading] = useState(false)
@@ -60,6 +66,28 @@ function App() {
   const [searchTerm, setSearchTerm] = useState('')
   const transcriptRef = useRef<HTMLDivElement>(null)
   const holdingsRequestedRef = useRef(false)
+
+  useEffect(() => {
+    if (!supabase) return
+    let active = true
+    supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (active) setSession(data.session)
+      })
+      .finally(() => {
+        if (active) setAuthLoading(false)
+      })
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (active) setSession(nextSession)
+    })
+    return () => {
+      active = false
+      subscription.unsubscribe()
+    }
+  }, [])
 
   const loadDashboard = useCallback(async () => {
     setLoading(true)
@@ -138,6 +166,24 @@ function App() {
           ? 'AI assistant'
           : 'Market research'
 
+  if (authLoading) {
+    return (
+      <div className="login-shell">
+        <div className="loading-state">
+          <LoaderCircle size={22} className="spinning" />
+          <span>Checking session…</span>
+        </div>
+      </div>
+    )
+  }
+
+  if (!session) {
+    return <LoginPage />
+  }
+
+  const userEmail = session.user.email ?? 'Account owner'
+  const avatarInitials = userEmail.slice(0, 2).toUpperCase()
+
   return (
     <div className={`app-shell ${view === 'assistant' ? 'assistant-shell' : ''}`}>
       <aside className="sidebar glass-panel">
@@ -180,13 +226,19 @@ function App() {
             <span>Help & support</span>
           </button>
           <div className="profile-row">
-            <div className="profile-avatar">AJ</div>
+            <div className="profile-avatar">{avatarInitials}</div>
             <div className="profile-copy">
-              <strong>Account owner</strong>
-              <small>Personal</small>
+              <strong title={userEmail}>{userEmail}</strong>
+              <small>Signed in</small>
             </div>
-            <button className="icon-button profile-menu" aria-label="Account menu">
-              <ChevronDown size={16} />
+            <button
+              className="icon-button profile-menu"
+              aria-label="Sign out"
+              title="Sign out"
+              type="button"
+              onClick={() => void supabase?.auth.signOut()}
+            >
+              <LogOut size={15} />
             </button>
           </div>
         </div>

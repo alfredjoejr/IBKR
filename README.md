@@ -18,6 +18,10 @@ GitHub Actions runs frontend lint/build checks and backend tests on pushes to `m
 
 ## Modes
 
+- **Authentication & Supabase**: All API endpoints (except `GET /api/health`) require a verified Supabase Auth session and reject unauthenticated or non-allowlisted callers (`401`/`403`).
+  1. Create a Supabase project and run [supabase/schema.sql](supabase/schema.sql) in the Supabase SQL Editor to create the RLS-protected `user_watchlists` table.
+  2. Set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `ALLOWED_EMAILS` (comma-separated owner email allowlist), `VITE_SUPABASE_URL`, and `VITE_SUPABASE_ANON_KEY` in `.env`.
+  3. Create your account user in Supabase Authentication → Users (with Email/Password) and disable public signups in Supabase Auth settings for single-owner use.
 - `IBKR_MODE=paper` connects to a locally running TWS or IB Gateway paper account (required for the Holdings view). Enable socket clients in TWS/Gateway and use its paper-trading API port. The backend only requests account, position, and historical market data.
 - The Overview watchlist (`GET /api/watchlist` and `GET /api/symbols/search`) uses Finnhub (`FINNHUB_API_KEY`) for US prices, symbol search, and analyst ratings, and `yfinance` for non-US/London prices (such as `HSBA.L`) and analyst price-target forecasts.
 - Set `GOOGLE_API_KEY` to enable Gemini. Gemini receives only the read-only account tools defined by the backend. No order tool is available.

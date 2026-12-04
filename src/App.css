@@ -102,15 +102,19 @@ button {
 .workspace-copy,
 .profile-copy {
   display: grid;
+  min-width: 0;
   flex: 1;
   gap: 1px;
 }
 
 .workspace-copy strong,
 .profile-copy strong {
+  overflow: hidden;
   color: var(--text-strong);
   font-size: 12px;
   font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .workspace-copy small,

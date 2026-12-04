@@ -1,3 +1,5 @@
+import { supabase } from './lib/supabase'
+
 export type AccountSummary = {
   net_liquidation: number
   cash: number
@@ -119,10 +121,17 @@ export type ResearchCatalystSection = {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const session = supabase ? (await supabase.auth.getSession()).data.session : null
+  const token = session?.access_token
+  const authHeader: Record<string, string> = token
+    ? { Authorization: `Bearer ${token}` }
+    : {}
+
   const response = await fetch(path, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...authHeader,
       ...init?.headers,
     },
   })
@@ -131,7 +140,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const payload = (await response.json().catch(() => null)) as
       | { detail?: string }
       | null
-    throw new Error(payload?.detail ?? `Request failed (${response.status}).`)
+    const detail = payload?.detail ?? `Request failed (${response.status}).`
+    if (response.status === 401 && supabase) {
+      await supabase.auth.signOut()
+    }
+    throw new Error(detail)
   }
 
   return (await response.json()) as T
@@ -213,6 +226,17 @@ export function searchSymbols(query: string) {
   return request<{ results: SymbolSearchResult[] }>(
     `/api/symbols/search?q=${encodeURIComponent(query)}`,
   )
+}
+
+export function getSavedWatchlistSymbols() {
+  return request<{ symbols: string[] }>('/api/watchlist/symbols')
+}
+
+export function saveWatchlistSymbols(symbols: string[]) {
+  return request<{ symbols: string[] }>('/api/watchlist/symbols', {
+    method: 'PUT',
+    body: JSON.stringify({ symbols }),
+  })
 }
 
 export function getResearch(question: string) {

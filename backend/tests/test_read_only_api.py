@@ -14,6 +14,7 @@ from google import genai
 from google.genai import types
 
 from backend.app.agent import ModelSettings, RouteDecision, run_agent
+from backend.app.auth import AuthenticatedUser, clear_auth_cache, require_authenticated_user
 from backend.app.main import PortfolioService, app
 from backend.app.providers import BrokerError, IBKRPaperBroker, fetch_finnhub_quote
 from backend.app.research import (
@@ -338,7 +339,21 @@ class PortfolioAndQuoteTests(unittest.TestCase):
         self.assertEqual(fake_client.models.models, ["router-model", "deep-model"])
 
 
+def _fake_user() -> AuthenticatedUser:
+    return AuthenticatedUser(
+        id="user-1",
+        email="owner@example.com",
+        access_token="test-access-token",
+    )
+
+
 class AssistantEndpointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        app.dependency_overrides[require_authenticated_user] = _fake_user
+
+    def tearDown(self) -> None:
+        app.dependency_overrides.clear()
+
     def test_assistant_returns_answer_and_selected_model(self) -> None:
         expected = {
             "answer": "Your account summary is ready.",
@@ -359,6 +374,12 @@ class AssistantEndpointTests(unittest.TestCase):
 
 
 class ResearchEndpointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        app.dependency_overrides[require_authenticated_user] = _fake_user
+
+    def tearDown(self) -> None:
+        app.dependency_overrides.clear()
+
     def test_research_requires_both_server_side_provider_keys(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             response = TestClient(app).post(
@@ -754,12 +775,14 @@ class IBKRPaperBrokerTests(unittest.TestCase):
 
 class WatchlistTests(unittest.TestCase):
     def setUp(self) -> None:
+        app.dependency_overrides[require_authenticated_user] = _fake_user
         self._temp_dir = tempfile.TemporaryDirectory()
         self._orig_db_path = watchlist_module.CACHE_DB_PATH
         watchlist_module.CACHE_DB_PATH = Path(self._temp_dir.name) / "watchlist.db"
         clear_watchlist_cache()
 
     def tearDown(self) -> None:
+        app.dependency_overrides.clear()
         clear_watchlist_cache()
         watchlist_module.CACHE_DB_PATH = self._orig_db_path
         self._temp_dir.cleanup()
@@ -1013,3 +1036,121 @@ class WatchlistTests(unittest.TestCase):
         results = response.json()["results"]
         self.assertEqual([r["symbol"] for r in results], ["HSBC", "HSBA.L"])
         self.assertEqual(len(results_direct), 2)
+
+
+class AuthSecurityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        app.dependency_overrides.clear()
+        clear_auth_cache()
+
+    def tearDown(self) -> None:
+        app.dependency_overrides.clear()
+        clear_auth_cache()
+
+    def test_health_is_public_with_security_headers(self) -> None:
+        response = TestClient(app).get("/api/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ok"})
+        self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(response.headers.get("X-Frame-Options"), "DENY")
+
+    def test_all_protected_endpoints_reject_missing_auth(self) -> None:
+        env = {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_ANON_KEY": "anon-key",
+            "ALLOWED_EMAILS": "owner@example.com",
+        }
+        with patch.dict(os.environ, env):
+            client = TestClient(app)
+            checks = [
+                client.get("/api/dashboard"),
+                client.get("/api/watchlist?symbols=AAPL"),
+                client.get("/api/watchlist/symbols"),
+                client.put("/api/watchlist/symbols", json={"symbols": ["AAPL"]}),
+                client.get("/api/symbols/search?q=aapl"),
+                client.get("/api/market/AAPL/quote"),
+                client.get("/api/market/AAPL/history"),
+                client.post("/api/assistant", json={"question": "Price of AAPL?"}),
+                client.post("/api/research", json={"question": "Research AAPL", "symbols": ["AAPL"]}),
+            ]
+        for res in checks:
+            self.assertEqual(res.status_code, 401, f"Expected 401 for {res.request.url}")
+
+    def test_rejects_non_allowlisted_user_with_403_and_invalid_token_with_401(self) -> None:
+        env = {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_ANON_KEY": "anon-key",
+            "ALLOWED_EMAILS": "owner@example.com",
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            auth = request.headers.get("Authorization")
+            if auth == "Bearer bad-token":
+                return httpx.Response(401, json={"error": "invalid"})
+            if auth == "Bearer stranger-token":
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "u-stranger",
+                        "email": "attacker@evil.com",
+                        "email_confirmed_at": "2026-12-01T00:00:00Z",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "u-owner",
+                    "email": "owner@example.com",
+                    "email_confirmed_at": "2026-12-01T00:00:00Z",
+                },
+            )
+
+        real_async_client = httpx.AsyncClient
+
+        class FakeAsyncClient:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                self._inner = real_async_client(transport=httpx.MockTransport(handler))
+
+            async def __aenter__(self) -> httpx.AsyncClient:
+                return await self._inner.__aenter__()
+
+            async def __aexit__(self, *args: object) -> None:
+                await self._inner.__aexit__(*args)
+
+        with (
+            patch.dict(os.environ, env),
+            patch("backend.app.auth.httpx.AsyncClient", FakeAsyncClient),
+        ):
+            client = TestClient(app)
+            bad_res = client.get(
+                "/api/watchlist/symbols",
+                headers={"Authorization": "Bearer bad-token"},
+            )
+            stranger_res = client.get(
+                "/api/watchlist/symbols",
+                headers={"Authorization": "Bearer stranger-token"},
+            )
+            owner_res = client.get(
+                "/api/watchlist/symbols",
+                headers={"Authorization": "Bearer owner-token"},
+            )
+
+        self.assertEqual(bad_res.status_code, 401)
+        self.assertEqual(stranger_res.status_code, 403)
+        self.assertEqual(owner_res.status_code, 200)
+        self.assertIn("NVDA", owner_res.json()["symbols"])
+
+    def test_watchlist_symbols_put_validates_and_saves(self) -> None:
+        app.dependency_overrides[require_authenticated_user] = _fake_user
+        with patch(
+            "backend.app.main.save_user_watchlist_symbols",
+            return_value=["AAPL", "HSBA.L"],
+        ) as save_mock:
+            client = TestClient(app)
+            bad = client.put("/api/watchlist/symbols", json={"symbols": ["../bad"]})
+            ok = client.put("/api/watchlist/symbols", json={"symbols": ["aapl", "hsba.l"]})
+
+        self.assertEqual(bad.status_code, 422)
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.json(), {"symbols": ["AAPL", "HSBA.L"]})
+        save_mock.assert_awaited_once()

@@ -10,14 +10,16 @@ from typing import Any
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from google.genai.errors import APIError
 from pydantic import BaseModel, Field, field_validator
 
 from .agent import run_agent
+from .auth import AuthenticatedUser, require_authenticated_user
 from .providers import BrokerError, IBKRPaperBroker, fetch_finnhub_quote
 from .research import MAX_SYMBOLS, FinnhubResearchProvider, ResearchProviderError, run_research
+from .supabase_store import get_user_watchlist_symbols, save_user_watchlist_symbols
 from .watchlist import get_company_fundamentals, get_watchlist, search_symbols
 
 WATCHLIST_SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")
@@ -61,6 +63,26 @@ class ResearchRequest(BaseModel):
         if value is not None and any(not symbol.strip() for symbol in value):
             raise ValueError("Ticker symbols must not be blank.")
         return value
+
+
+class WatchlistSymbolsRequest(BaseModel):
+    symbols: list[str] = Field(min_length=1, max_length=30)
+
+    @field_validator("symbols")
+    @classmethod
+    def validate_symbols(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            sym = raw.strip().upper()
+            if not sym or not WATCHLIST_SYMBOL_PATTERN.fullmatch(sym):
+                raise ValueError(f"Invalid ticker symbol: {raw}")
+            if sym not in seen:
+                seen.add(sym)
+                cleaned.append(sym)
+        if not cleaned:
+            raise ValueError("Provide at least one ticker symbol.")
+        return cleaned
 
 
 class PortfolioService:
@@ -202,13 +224,29 @@ if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     }
 
 app = FastAPI(**_fastapi_kwargs)
+_cors_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=_cors_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next: Any) -> Any:
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
 
 
 def service() -> PortfolioService:
@@ -220,12 +258,13 @@ def service() -> PortfolioService:
 
 @app.get("/api/health")
 async def health() -> dict[str, str]:
-    mode = os.getenv("IBKR_MODE", "paper").strip().lower()
-    return {"status": "ok", "mode": mode}
+    return {"status": "ok"}
 
 
 @app.get("/api/dashboard")
-async def dashboard() -> dict[str, Any]:
+async def dashboard(
+    _: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
     portfolio = service()
     try:
         return await portfolio.dashboard()
@@ -234,7 +273,10 @@ async def dashboard() -> dict[str, Any]:
 
 
 @app.get("/api/market/{symbol}/history")
-async def market_history(symbol: str) -> dict[str, Any]:
+async def market_history(
+    symbol: str,
+    _: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
     if not re.fullmatch(r"[A-Za-z0-9.]{1,10}", symbol):
         raise HTTPException(status_code=422, detail="Provide a valid ticker symbol.")
     try:
@@ -244,7 +286,10 @@ async def market_history(symbol: str) -> dict[str, Any]:
 
 
 @app.get("/api/market/{symbol}/quote")
-async def market_quote(symbol: str) -> dict[str, Any]:
+async def market_quote(
+    symbol: str,
+    _: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
     if not re.fullmatch(r"[A-Za-z0-9.-]{1,10}", symbol):
         raise HTTPException(status_code=422, detail="Provide a valid ticker symbol.")
     api_key = os.getenv("FINNHUB_API_KEY", "").strip()
@@ -254,8 +299,26 @@ async def market_quote(symbol: str) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+@app.get("/api/watchlist/symbols")
+async def watchlist_symbols_get(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, list[str]]:
+    return {"symbols": await get_user_watchlist_symbols(user)}
+
+
+@app.put("/api/watchlist/symbols")
+async def watchlist_symbols_put(
+    request: WatchlistSymbolsRequest,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, list[str]]:
+    return {"symbols": await save_user_watchlist_symbols(user, request.symbols)}
+
+
 @app.get("/api/watchlist")
-async def watchlist(symbols: str = "") -> dict[str, Any]:
+async def watchlist(
+    symbols: str = "",
+    _: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
     api_key = os.getenv("FINNHUB_API_KEY", "").strip()
     if not api_key:
         raise HTTPException(
@@ -290,7 +353,10 @@ async def watchlist(symbols: str = "") -> dict[str, Any]:
 
 
 @app.get("/api/symbols/search")
-async def symbols_search(q: str = "") -> dict[str, Any]:
+async def symbols_search(
+    q: str = "",
+    _: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
     query = q.strip()
     if not 1 <= len(query) <= 40:
         raise HTTPException(
@@ -309,7 +375,10 @@ async def symbols_search(q: str = "") -> dict[str, Any]:
 
 
 @app.post("/api/assistant")
-async def assistant(request: AssistantRequest) -> dict[str, str]:
+async def assistant(
+    request: AssistantRequest,
+    _: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, str]:
     api_key = os.getenv("GOOGLE_API_KEY", "").strip()
     if not api_key:
         raise HTTPException(
@@ -340,7 +409,10 @@ async def assistant(request: AssistantRequest) -> dict[str, str]:
 
 
 @app.post("/api/research")
-async def research(request: ResearchRequest) -> dict[str, Any]:
+async def research(
+    request: ResearchRequest,
+    _: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
     google_api_key = os.getenv("GOOGLE_API_KEY", "").strip()
     if not google_api_key:
         raise HTTPException(
