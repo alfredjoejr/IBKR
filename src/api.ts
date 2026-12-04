@@ -31,6 +31,93 @@ export type DashboardData = {
   equity_curve: HistoryPoint[]
 }
 
+export type ResearchBrief = {
+  question: string
+  symbols: string[]
+  generated_at: string
+  summary: string
+  model: string
+  sections: {
+    news: ResearchNewsSection[]
+    market_signals: ResearchMarketSection[]
+    analyst_ratings: ResearchAnalystSection[]
+    upcoming_catalysts: ResearchCatalystSection[]
+  }
+}
+
+export type ResearchNewsSection = {
+  symbol: string
+  status: 'available' | 'no_data' | 'unavailable'
+  error?: string
+  items: {
+    headline: string | null
+    summary: string | null
+    source: string | null
+    source_url: string | null
+    published_at: string | null
+  }[]
+  provider: string
+  source_url: string
+  retrieved_at: string
+  freshness: string
+}
+
+export type ResearchMarketSection = {
+  symbol: string
+  status: 'available' | 'no_data' | 'unavailable'
+  error?: string
+  current_price: number | null
+  change: number | null
+  change_pct: number | null
+  latest_daily_return_pct: number | null
+  latest_volume_vs_20_day_average: number | null
+  observed_at: string | null
+  provider: string
+  source_url: string
+  retrieved_at: string
+  freshness: string
+}
+
+export type ResearchAnalystSection = {
+  symbol: string
+  status: 'available' | 'no_data' | 'unavailable'
+  error?: string
+  ratings: {
+    period: string | null
+    strong_buy: number | null
+    buy: number | null
+    hold: number | null
+    sell: number | null
+    strong_sell: number | null
+  }[]
+  provider: string
+  source_url: string
+  observed_at: string | null
+  retrieved_at: string
+  freshness: string
+}
+
+export type ResearchCatalystSection = {
+  symbol: string
+  status: 'available' | 'no_data' | 'unavailable'
+  error?: string
+  events: {
+    event: string
+    date: string | null
+    hour: string | null
+    quarter: number | null
+    year: number | null
+    eps_estimate: number | null
+    revenue_estimate: number | null
+    symbol: string
+  }[]
+  scope: string
+  provider: string
+  source_url: string
+  retrieved_at: string
+  freshness: string
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -63,6 +150,13 @@ export async function getHistory(symbol: string) {
 
 export function askAssistant(question: string) {
   return request<{ answer: string; model: string; route: string }>('/api/assistant', {
+    method: 'POST',
+    body: JSON.stringify({ question }),
+  })
+}
+
+export function getResearch(question: string) {
+  return request<ResearchBrief>('/api/research', {
     method: 'POST',
     body: JSON.stringify({ question }),
   })
