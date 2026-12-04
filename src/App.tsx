@@ -8,6 +8,7 @@ import {
   Bot,
   ChevronDown,
   CircleHelp,
+  KeyRound,
   LayoutDashboard,
   LoaderCircle,
   LogOut,
@@ -64,6 +65,7 @@ function App() {
   const [assistantError, setAssistantError] = useState('')
   const [asking, setAsking] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
+  const [passkeyNotice, setPasskeyNotice] = useState('')
   const transcriptRef = useRef<HTMLDivElement>(null)
   const holdingsRequestedRef = useRef(false)
 
@@ -166,6 +168,23 @@ function App() {
           ? 'AI assistant'
           : 'Market research'
 
+  async function handleRegisterPasskey() {
+    if (!supabase) return
+    setPasskeyNotice('Adding passkey…')
+    try {
+      const { error: regError } = await supabase.auth.registerPasskey()
+      if (regError) {
+        setPasskeyNotice(regError.message)
+        return
+      }
+      setPasskeyNotice('Passkey added')
+    } catch (err) {
+      setPasskeyNotice(
+        err instanceof Error ? err.message : 'Could not register passkey.',
+      )
+    }
+  }
+
   if (authLoading) {
     return (
       <div className="login-shell">
@@ -221,6 +240,17 @@ function App() {
         </nav>
 
         <div className="sidebar-bottom">
+          {'PublicKeyCredential' in window && (
+            <button
+              className="help-link"
+              type="button"
+              onClick={() => void handleRegisterPasskey()}
+              title={passkeyNotice || 'Register a passkey for passwordless sign-in'}
+            >
+              <KeyRound size={16} />
+              <span>{passkeyNotice || 'Add passkey'}</span>
+            </button>
+          )}
           <button className="help-link" type="button">
             <CircleHelp size={16} />
             <span>Help & support</span>

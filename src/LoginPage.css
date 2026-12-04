@@ -115,3 +115,45 @@
 .login-error code {
   color: var(--text-strong);
 }
+
+.login-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--subtle);
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.login-divider::before,
+.login-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--stroke);
+}
+
+.login-passkey {
+  display: inline-flex;
+  height: 38px;
+  width: 100%;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1px solid var(--stroke-strong);
+  border-radius: 6px;
+  color: var(--text-strong);
+  background: var(--surface-elevated);
+  font-size: 13px;
+  font-weight: 600;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.login-passkey:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.login-passkey:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}

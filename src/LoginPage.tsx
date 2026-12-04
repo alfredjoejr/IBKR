@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { LoaderCircle, Lock } from 'lucide-react'
+import { KeyRound, LoaderCircle, Lock } from 'lucide-react'
 import { isSupabaseConfigured, supabase } from './lib/supabase'
 import './LoginPage.css'
 
@@ -12,7 +12,26 @@ function LoginPage({ notice = '' }: LoginPageProps) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [passkeySubmitting, setPasskeySubmitting] = useState(false)
   const [error, setError] = useState('')
+  const passkeySupported =
+    typeof window !== 'undefined' && 'PublicKeyCredential' in window
+
+  async function handlePasskeySignIn() {
+    if (!supabase || submitting || passkeySubmitting) return
+    setPasskeySubmitting(true)
+    setError('')
+    try {
+      const { error: authError } = await supabase.auth.signInWithPasskey()
+      if (authError) {
+        setError(authError.message)
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Passkey sign-in failed.')
+    } finally {
+      setPasskeySubmitting(false)
+    }
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -101,7 +120,7 @@ function LoginPage({ notice = '' }: LoginPageProps) {
             <button
               className="login-submit"
               type="submit"
-              disabled={submitting || !email.trim() || !password}
+              disabled={submitting || passkeySubmitting || !email.trim() || !password}
             >
               {submitting ? (
                 <>
@@ -115,6 +134,32 @@ function LoginPage({ notice = '' }: LoginPageProps) {
                 </>
               )}
             </button>
+
+            {passkeySupported && (
+              <>
+                <div className="login-divider">
+                  <span>or</span>
+                </div>
+                <button
+                  className="login-passkey"
+                  type="button"
+                  disabled={submitting || passkeySubmitting}
+                  onClick={() => void handlePasskeySignIn()}
+                >
+                  {passkeySubmitting ? (
+                    <>
+                      <LoaderCircle size={16} className="spinning" />
+                      Verifying passkey…
+                    </>
+                  ) : (
+                    <>
+                      <KeyRound size={15} />
+                      Sign in with passkey
+                    </>
+                  )}
+                </button>
+              </>
+            )}
           </form>
         )}
       </div>
