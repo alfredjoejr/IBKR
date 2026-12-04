@@ -769,8 +769,60 @@ class IBKRPaperBrokerTests(unittest.TestCase):
         self.assertEqual(summary["currency"], "USD")
         self.assertIsNone(summary["daily_pnl"])
         self.assertTrue(requested["readonly"])
-        self.assertEqual(requested["account_updates"], "DU123456")
+        self.assertNotIn("account_updates", requested)
         self.assertTrue(requested["disconnected"])
+
+    def test_account_summary_derives_currency_from_summary_and_full_available_funds(self) -> None:
+        class FakeIB:
+            async def connectAsync(self, host: str, port: int, **kwargs: object) -> None:
+                pass
+
+            def managedAccounts(self) -> list[str]:
+                return ["DUR334173"]
+
+            async def accountSummaryAsync(self, account: str) -> list[SimpleNamespace]:
+                return [
+                    SimpleNamespace(
+                        account=account,
+                        tag="NetLiquidation",
+                        value="1002696.39",
+                        currency="USD",
+                    ),
+                    SimpleNamespace(
+                        account=account,
+                        tag="TotalCashValue",
+                        value="1002509.93",
+                        currency="USD",
+                    ),
+                    SimpleNamespace(
+                        account=account,
+                        tag="FullAvailableFunds",
+                        value="1002509.93",
+                        currency="USD",
+                    ),
+                ]
+
+            def accountValues(self, _account: str) -> list[SimpleNamespace]:
+                return []
+
+            def isConnected(self) -> bool:
+                return True
+
+            def disconnect(self) -> None:
+                pass
+
+        broker = IBKRPaperBroker("127.0.0.1", 4002, 25)
+        original_ib = __import__("ib_async").IB
+        __import__("ib_async").IB = FakeIB
+        try:
+            summary = asyncio.run(broker.get_account_summary())
+        finally:
+            __import__("ib_async").IB = original_ib
+
+        self.assertEqual(summary["net_liquidation"], 1002696.39)
+        self.assertEqual(summary["cash"], 1002509.93)
+        self.assertEqual(summary["buying_power"], 1002509.93)
+        self.assertEqual(summary["currency"], "USD")
 
 
 class WatchlistTests(unittest.TestCase):

@@ -124,10 +124,7 @@ class PortfolioService:
         return sorted(enriched, key=lambda item: item["market_value"] or 0, reverse=True)
 
     async def dashboard(self) -> dict[str, Any]:
-        account, positions = await asyncio.gather(
-            self.broker.get_account_summary(),
-            self.broker.get_positions(),
-        )
+        account, positions = await self.broker.get_account_and_positions()
         positions = await self._enrich_positions_with_live_quotes(positions)
         symbol = positions[0]["symbol"] if positions else "SPY"
         return {

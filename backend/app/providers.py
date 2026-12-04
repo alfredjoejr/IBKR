@@ -88,12 +88,130 @@ async def fetch_finnhub_quote(
     }
 
 
+_IBKR_LOCK = asyncio.Lock()
+
+
+async def _read_account_summary_from_ib(ib: Any) -> dict[str, Any]:
+    accounts = ib.managedAccounts()
+    if not accounts:
+        raise BrokerError("IBKR did not report a managed paper account.")
+    account = accounts[0]
+    values = await ib.accountSummaryAsync(account)
+
+    base_currency = next(
+        (
+            item.value.upper()
+            for item in ib.accountValues(account)
+            if item.tag in {"Currency", "RealCurrency"}
+            and isinstance(item.value, str)
+            and item.value.strip()
+            and item.value.strip().upper() != "BASE"
+        ),
+        "",
+    )
+    if not base_currency:
+        base_currency = next(
+            (
+                item.currency.upper()
+                for item in values
+                if item.account == account
+                and item.tag
+                in {"NetLiquidation", "TotalCashValue", "AvailableFunds", "FullAvailableFunds"}
+                and isinstance(item.currency, str)
+                and item.currency.strip()
+                and item.currency.strip().upper() != "BASE"
+            ),
+            "",
+        )
+
+    account_values: dict[str, str] = {}
+    for item in values:
+        if item.account != account:
+            continue
+        if item.currency == "BASE":
+            account_values.setdefault(item.tag, item.value)
+        elif base_currency and item.currency == base_currency:
+            account_values[item.tag] = item.value
+
+    unrealized_pnl = finite_number(account_values.get("UnrealizedPnL"))
+    if unrealized_pnl is None:
+        unrealized_pnl = next(
+            (
+                finite_number(item.value)
+                for item in ib.accountValues(account)
+                if item.tag == "UnrealizedPnL"
+                and item.currency in {base_currency, "BASE"}
+            ),
+            None,
+        )
+
+    try:
+        if not base_currency:
+            raise BrokerError("IBKR did not provide the account base currency.")
+        buying_power_raw = account_values.get("AvailableFunds") or account_values[
+            "FullAvailableFunds"
+        ]
+        return {
+            "net_liquidation": float(account_values["NetLiquidation"]),
+            "cash": float(account_values["TotalCashValue"]),
+            "buying_power": float(buying_power_raw),
+            "daily_pnl": None,
+            "unrealized_pnl": unrealized_pnl,
+            "currency": base_currency,
+        }
+    except (KeyError, ValueError) as exc:
+        raise BrokerError(
+            "IBKR did not return a complete base-currency account summary."
+        ) from exc
+
+
+async def _read_positions_from_ib(ib: Any) -> list[dict[str, Any]]:
+    await ib.reqPositionsAsync()
+    portfolio = {item.contract.conId: item for item in ib.portfolio()}
+    positions = []
+    for position in ib.positions():
+        contract = position.contract
+        if contract.secType != "STK" or not position.position:
+            continue
+        portfolio_item = portfolio.get(contract.conId)
+        market_price = (
+            finite_number(portfolio_item.marketPrice) if portfolio_item else None
+        )
+        if market_price is not None and market_price <= 0:
+            market_price = None
+        market_value = (
+            market_price * float(position.position)
+            if market_price is not None
+            else None
+        )
+        cost = finite_number(position.avgCost)
+        unrealized = (
+            finite_number(portfolio_item.unrealizedPNL) if portfolio_item else None
+        )
+        positions.append(
+            {
+                "symbol": contract.symbol,
+                "name": contract.localSymbol or contract.symbol,
+                "quantity": float(position.position),
+                "avg_cost": cost,
+                "market_price": market_price,
+                "market_value": market_value,
+                "unrealized_pnl": unrealized,
+                "change_pct": None,
+            }
+        )
+    return sorted(
+        positions,
+        key=lambda item: item["market_value"] or 0,
+        reverse=True,
+    )
+
+
 class IBKRPaperBroker:
     def __init__(self, host: str, port: int, client_id: int) -> None:
         self.host = host
         self.port = port
         self.client_id = client_id
-        self._lock = asyncio.Lock()
 
     async def _read(self, operation: Any) -> Any:
         try:
@@ -102,7 +220,7 @@ class IBKRPaperBroker:
             raise BrokerError("IBKR support is unavailable. Install backend requirements.") from exc
 
         try:
-            async with self._lock:
+            async with _IBKR_LOCK:
                 ib = IB()
                 try:
                     await ib.connectAsync(
@@ -112,7 +230,7 @@ class IBKRPaperBroker:
                         timeout=5,
                         readonly=True,
                     )
-                    return await operation(ib)
+                    return await asyncio.wait_for(operation(ib), timeout=10)
                 finally:
                     if ib.isConnected():
                         ib.disconnect()
@@ -125,91 +243,18 @@ class IBKRPaperBroker:
             ) from exc
 
     async def get_account_summary(self) -> dict[str, Any]:
-        async def read(ib: Any) -> dict[str, Any]:
-            accounts = ib.managedAccounts()
-            if not accounts:
-                raise BrokerError("IBKR did not report a managed paper account.")
-            account = accounts[0]
-            await ib.reqAccountUpdatesAsync(account)
-            values = await ib.accountSummaryAsync(account)
-            base_currency = next(
-                (
-                    item.value.upper()
-                    for item in ib.accountValues(account)
-                    if item.tag == "Currency"
-                ),
-                "",
-            )
-            account_values: dict[str, str] = {}
-            for item in values:
-                if item.account != account:
-                    continue
-                if item.currency == "BASE":
-                    account_values.setdefault(item.tag, item.value)
-                elif item.currency == base_currency:
-                    account_values[item.tag] = item.value
-            try:
-                if not base_currency:
-                    raise BrokerError("IBKR did not provide the account base currency.")
-                return {
-                    "net_liquidation": float(account_values["NetLiquidation"]),
-                    "cash": float(account_values["TotalCashValue"]),
-                    "buying_power": float(account_values["AvailableFunds"]),
-                    "daily_pnl": None,
-                    "unrealized_pnl": None,
-                    "currency": base_currency,
-                }
-            except (KeyError, ValueError) as exc:
-                raise BrokerError(
-                    "IBKR did not return a complete base-currency account summary."
-                ) from exc
-
-        return await self._read(read)
+        return await self._read(_read_account_summary_from_ib)
 
     async def get_positions(self) -> list[dict[str, Any]]:
-        async def read(ib: Any) -> list[dict[str, Any]]:
-            accounts = ib.managedAccounts()
-            if accounts:
-                await ib.reqAccountUpdatesAsync(accounts[0])
-            await ib.reqPositionsAsync()
-            portfolio = {item.contract.conId: item for item in ib.portfolio()}
-            positions = []
-            for position in ib.positions():
-                contract = position.contract
-                if contract.secType != "STK" or not position.position:
-                    continue
-                portfolio_item = portfolio.get(contract.conId)
-                market_price = (
-                    finite_number(portfolio_item.marketPrice) if portfolio_item else None
-                )
-                if market_price is not None and market_price <= 0:
-                    market_price = None
-                market_value = (
-                    market_price * float(position.position)
-                    if market_price is not None
-                    else None
-                )
-                cost = finite_number(position.avgCost)
-                unrealized = (
-                    finite_number(portfolio_item.unrealizedPNL) if portfolio_item else None
-                )
-                positions.append(
-                    {
-                        "symbol": contract.symbol,
-                        "name": contract.localSymbol or contract.symbol,
-                        "quantity": float(position.position),
-                        "avg_cost": cost,
-                        "market_price": market_price,
-                        "market_value": market_value,
-                        "unrealized_pnl": unrealized,
-                        "change_pct": None,
-                    }
-                )
-            return sorted(
-                positions,
-                key=lambda item: item["market_value"] or 0,
-                reverse=True,
-            )
+        return await self._read(_read_positions_from_ib)
+
+    async def get_account_and_positions(
+        self,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        async def read(ib: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            summary = await _read_account_summary_from_ib(ib)
+            positions = await _read_positions_from_ib(ib)
+            return summary, positions
 
         return await self._read(read)
 
