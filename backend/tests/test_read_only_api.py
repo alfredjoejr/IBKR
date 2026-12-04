@@ -4,7 +4,7 @@ import os
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -32,8 +32,78 @@ class DemoBrokerTests(unittest.TestCase):
 
         self.assertEqual(len(positions), 5)
         self.assertEqual(account["currency"], "USD")
-        self.assertEqual(len(bars), 22)
-        self.assertGreater(bars[-1]["value"], 0)
+        self.assertEqual(bars, [])
+
+    def test_demo_assistant_tools_label_simulated_values_and_withhold_history(self) -> None:
+        service = PortfolioService()
+
+        account = asyncio.run(service.execute_read_tool("get_account_summary", {}))
+        positions = asyncio.run(service.execute_read_tool("get_positions", {}))
+        history = asyncio.run(
+            service.execute_read_tool("get_historical_bars", {"symbol": "NVDA"})
+        )
+
+        self.assertEqual(account["data_mode"], "demo")
+        self.assertIn("not live market data", account["data_provenance"])
+        self.assertEqual(positions["data_mode"], "demo")
+        for position in positions["positions"]:
+            self.assertNotIn("market_price", position)
+            self.assertNotIn("market_value", position)
+        self.assertEqual(history["status"], "unavailable")
+        self.assertEqual(history["symbol"], "NVDA")
+        self.assertNotIn("bars", history)
+
+    def test_live_research_tool_reports_missing_provider_configuration(self) -> None:
+        service = PortfolioService()
+        with patch.dict(os.environ, {}, clear=True):
+            result = asyncio.run(
+                service.execute_read_tool(
+                    "get_live_market_research",
+                    {"question": "What is NVDA's latest quote?"},
+                )
+            )
+
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("FINNHUB_API_KEY", result["message"])
+        self.assertIn("No live market data", result["data_provenance"])
+
+    def test_live_research_tool_uses_configured_provider(self) -> None:
+        service = PortfolioService()
+        expected = {
+            "summary": "NVDA research summary.",
+            "symbols": ["NVDA"],
+            "sections": {"market_signals": [{"status": "available"}]},
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GOOGLE_API_KEY": "google-test-key",
+                    "FINNHUB_API_KEY": "finnhub-test-key",
+                },
+                clear=True,
+            ),
+            patch(
+                "backend.app.main.run_research",
+                new_callable=AsyncMock,
+                return_value=expected,
+            ) as run,
+        ):
+            result = asyncio.run(
+                service.execute_read_tool(
+                    "get_live_market_research",
+                    {"question": "What is NVDA's latest quote?"},
+                )
+            )
+
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["summary"], expected["summary"])
+        self.assertIn("Finnhub", result["data_provenance"])
+        run.assert_awaited_once_with(
+            "google-test-key",
+            "finnhub-test-key",
+            "What is NVDA's latest quote?",
+        )
 
     def test_tool_dispatch_rejects_order_tools_and_invalid_symbols(self) -> None:
         service = PortfolioService()
@@ -116,6 +186,10 @@ class DemoBrokerTests(unittest.TestCase):
         self.assertEqual(result["model"], "fast-model")
         self.assertEqual(result["route"], "fast")
         tool_config = fake_client.models.calls[1]["config"]
+        system_instruction = tool_config.system_instruction
+        self.assertIn("simulated sample data", system_instruction)
+        self.assertIn("Historical bars are unavailable in demo mode", system_instruction)
+        self.assertIn("summarize historical periods", system_instruction)
         declarations = [
             declaration.name
             for tool in tool_config.tools
@@ -123,7 +197,12 @@ class DemoBrokerTests(unittest.TestCase):
         ]
         self.assertEqual(
             declarations,
-            ["get_account_summary", "get_positions", "get_historical_bars"],
+            [
+                "get_account_summary",
+                "get_positions",
+                "get_historical_bars",
+                "get_live_market_research",
+            ],
         )
 
     def test_agent_routes_deep_questions_to_deep_model(self) -> None:
