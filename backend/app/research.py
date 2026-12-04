@@ -190,11 +190,11 @@ class FinnhubResearchProvider:
         observed_timestamp = (
             quote_timestamp
             if quote_timestamp is not None and quote_timestamp > 0
-            else latest[0] if latest else None
+            else None
         )
         current_price = _finite_number(quote.get("c"))
         if current_price is None or current_price <= 0:
-            current_price = latest[1] if latest else None
+            current_price = None
         daily_return = (
             (latest[1] / previous[1] - 1) * 100
             if latest and previous and previous[1]
@@ -208,7 +208,7 @@ class FinnhubResearchProvider:
         retrieved_at = _now_iso()
         return {
             "symbol": symbol,
-            "status": "available" if latest or current_price else "no_data",
+            "status": "available" if current_price else "no_data",
             "current_price": current_price,
             "change": _finite_number(quote.get("d")),
             "change_pct": _finite_number(quote.get("dp")),
@@ -224,6 +224,64 @@ class FinnhubResearchProvider:
                 "fresh"
                 if _is_recent(observed_timestamp, timedelta(days=3))
                 else "stale"
+            ),
+        }
+
+    async def live_quote(self, symbol: str) -> dict[str, Any]:
+        quote = await self._get("quote", symbol=symbol)
+        if not isinstance(quote, dict):
+            raise ResearchProviderError("Finnhub returned an invalid quote.")
+
+        price = _finite_number(quote.get("c"))
+        timestamp = _finite_number(quote.get("t"))
+        valid_quote = (
+            price is not None
+            and price > 0
+            and timestamp is not None
+            and timestamp > 0
+        )
+        fresh_quote = valid_quote and _is_recent(timestamp, timedelta(minutes=15))
+        observed_at = (
+            _utc_iso(timestamp)
+            if timestamp is not None and timestamp > 0
+            else None
+        )
+        delayed = quote.get("isDelayed")
+        delivery_status = (
+            "delayed"
+            if delayed is True
+            else "real-time"
+            if delayed is False
+            else "not specified by Finnhub"
+        )
+        return {
+            "symbol": symbol,
+            "status": (
+                "available"
+                if fresh_quote
+                else "stale"
+                if valid_quote
+                else "no_data"
+            ),
+            "current_price": price if fresh_quote else None,
+            "market_timestamp": observed_at,
+            "provider": "Finnhub",
+            "source_url": _provider_source(symbol),
+            "retrieved_at": _now_iso(),
+            "freshness": (
+                "fresh"
+                if fresh_quote
+                else "stale"
+                if valid_quote
+                else "unavailable"
+            ),
+            "delivery_status": delivery_status,
+            "message": (
+                None
+                if fresh_quote
+                else "Finnhub's latest quote is older than 15 minutes; no live price is available."
+                if valid_quote
+                else "Finnhub did not return a valid, timestamped quote."
             ),
         }
 
@@ -329,6 +387,40 @@ def _unavailable_result(category: str, symbol: str, error: ResearchProviderError
         "freshness": "unavailable",
         "category": category,
     }
+
+
+def _unavailable_quote(symbol: str, message: str) -> dict[str, Any]:
+    return {
+        "symbol": symbol,
+        "status": "unavailable",
+        "current_price": None,
+        "market_timestamp": None,
+        "message": message,
+        "provider": "Finnhub",
+        "source_url": _provider_source(symbol),
+        "retrieved_at": _now_iso(),
+        "freshness": "unavailable",
+        "delivery_status": "not specified by Finnhub",
+    }
+
+
+async def run_live_quote(finnhub_api_key: str, symbol: str) -> dict[str, Any]:
+    normalized_symbol = _normalize_symbols([symbol])[0]
+    if not finnhub_api_key.strip():
+        return _unavailable_quote(
+            normalized_symbol,
+            "Live quotes are not configured; FINNHUB_API_KEY is missing.",
+        )
+    async with httpx.AsyncClient(timeout=15.0) as http_client:
+        provider = FinnhubResearchProvider(http_client, finnhub_api_key)
+        try:
+            return await provider.live_quote(normalized_symbol)
+        except ResearchProviderError as exc:
+            return _unavailable_quote(
+                normalized_symbol,
+                "Finnhub live quote unavailable; check FINNHUB_API_KEY and quote "
+                f"market-data access. Provider error: {exc}",
+            )
 
 
 async def _collect(

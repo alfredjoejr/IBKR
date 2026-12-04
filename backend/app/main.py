@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .agent import run_agent
 from .providers import BrokerError, DemoBroker, IBKRPaperBroker
-from .research import MAX_SYMBOLS, run_research
+from .research import MAX_SYMBOLS, run_live_quote, run_research
 
 load_dotenv()
 
@@ -119,6 +119,16 @@ class PortfolioService:
                     "symbol": symbol.upper(),
                     "bars": await self.broker.get_history(symbol),
                 }
+            )
+        if name == "get_live_quote":
+            symbol = arguments.get("symbol", "")
+            if not isinstance(symbol, str) or not re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9.-]{0,9}", symbol
+            ):
+                raise ValueError("Provide a valid stock ticker symbol.")
+            return await run_live_quote(
+                os.getenv("FINNHUB_API_KEY", "").strip(),
+                symbol,
             )
         if name == "get_live_market_research":
             question = arguments.get("question", "")

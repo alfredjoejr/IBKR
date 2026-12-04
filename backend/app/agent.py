@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import operator
 import os
+import re
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, TypedDict
 
@@ -11,10 +12,19 @@ from google.genai import types
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ValidationError
 
+from .research import _plan_symbols
+
 Route = Literal["fast", "balanced", "reasoning", "deep"]
 MAX_TOOL_ROUNDS = 4
 MAX_TOOL_CALLS = 8
 MAX_GRAPH_STEPS = 12
+LIVE_QUOTE_INTENT = re.compile(
+    r"\b(?:live|current|latest|real[- ]?time|now|today)\b.{0,50}"
+    r"\b(?:price|quote|trading|trade)\b|"
+    r"\b(?:price|quote|trading|trade)\b.{0,50}"
+    r"\b(?:live|current|latest|real[- ]?time|now|today)\b",
+    re.IGNORECASE,
+)
 
 
 class RouteDecision(BaseModel):
@@ -89,11 +99,29 @@ def build_tools() -> list[types.Tool]:
             ),
         ),
         types.FunctionDeclaration(
+            name="get_live_quote",
+            description=(
+                "Retrieve a timestamped live/current stock quote from Finnhub. "
+                "Always use this for live, current, latest, or real-time price requests. "
+                "Never substitute historical bars or demo portfolio prices."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "symbol": types.Schema(
+                        type=types.Type.STRING,
+                        description="Stock ticker symbol, for example NVDA.",
+                    )
+                },
+                required=["symbol"],
+            ),
+        ),
+        types.FunctionDeclaration(
             name="get_live_market_research",
             description=(
-                "Use the configured Finnhub research provider for sourced live quotes, "
-                "news, analyst trends, and upcoming earnings catalysts. Use this for "
-                "live market questions, not demo portfolio prices."
+                "Use the configured Finnhub research provider for company news, "
+                "analyst trends, and upcoming earnings catalysts. For live/current "
+                "stock prices, use get_live_quote instead."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
@@ -108,6 +136,43 @@ def build_tools() -> list[types.Tool]:
         ),
     ]
     return [types.Tool(function_declarations=declarations)]
+
+
+def _format_live_quotes(quotes: list[dict[str, Any]]) -> str:
+    answers = []
+    for quote in quotes:
+        symbol = quote["symbol"]
+        if quote.get("status") == "available":
+            delivery_status = quote.get(
+                "delivery_status",
+                "real-time/delayed status not specified by Finnhub",
+            )
+            answers.append(
+                f"{symbol}: ${quote['current_price']:.2f} USD as of "
+                f"{quote['market_timestamp']} (Finnhub; {delivery_status}). "
+                f"Source: {quote['source_url']}"
+            )
+            continue
+        message = quote.get("message") or "Finnhub returned no usable live quote."
+        source = quote.get("source_url")
+        source_text = f" Source: {source}" if source else ""
+        market_timestamp = quote.get("market_timestamp")
+        timestamp_text = (
+            f" Last quote timestamp: {market_timestamp}."
+            if market_timestamp
+            else ""
+        )
+        delivery_status = quote.get("delivery_status")
+        delivery_text = (
+            f" Feed status: {delivery_status}."
+            if delivery_status and delivery_status != "not specified by Finnhub"
+            else ""
+        )
+        answers.append(
+            f"{symbol}: Live quote unavailable. {message} No historical or demo "
+            f"price was substituted.{timestamp_text}{delivery_text}{source_text}"
+        )
+    return "\n".join(answers)
 
 
 def build_agent_graph(
@@ -167,15 +232,18 @@ def build_agent_graph(
                 "Demo position market prices and values are omitted from the assistant's "
                 "tools. Never use a demo value to answer a quote or current-price request. "
                 "Historical bars are unavailable in demo mode. For live quotes, news, analyst "
-                "ratings, or catalysts, use get_live_market_research. If it reports "
-                "unavailable or no data, say so; do not invent or infer results."
+                "ratings, or catalysts, use the relevant Finnhub research tool. For live, "
+                "current, latest, or real-time price requests, always call get_live_quote "
+                "before answering; never use historical bars or demo values as a fallback. "
+                "If the quote is unavailable or stale, say so and provide no current price."
             )
         else:
             mode_guidance = (
                 "The portfolio is connected to an IBKR paper account. Treat broker position "
                 "prices as account data, not as a timestamped live quote. For live quotes, "
-                "news, ratings, or catalysts, use get_live_market_research and clearly "
-                "report unavailable or no-data results."
+                "always use get_live_quote, not historical bars. Use the Finnhub research "
+                "tool for news, ratings, or catalysts and clearly report unavailable or "
+                "no-data results."
             )
         response = client.models.generate_content(
             model=state["model"],
@@ -272,8 +340,41 @@ def run_agent(
     portfolio: Any,
     settings: ModelSettings | None = None,
 ) -> dict[str, str]:
+    selected_settings = settings or ModelSettings.from_env()
     with genai.Client(api_key=api_key) as client:
-        graph = build_agent_graph(client, portfolio, settings or ModelSettings.from_env())
+        if LIVE_QUOTE_INTENT.search(question):
+            symbols = _plan_symbols(client, question)
+            if not symbols:
+                return {
+                    "answer": (
+                        "I couldn't identify a stock ticker for a live quote. Include "
+                        "the ticker symbol; no historical or demo price is used as a "
+                        "live-price substitute."
+                    ),
+                    "model": selected_settings.fast,
+                    "route": "fast",
+                }
+
+            async def read_quotes() -> list[dict[str, Any]]:
+                return list(
+                    await asyncio.gather(
+                        *(
+                            portfolio.execute_read_tool(
+                                "get_live_quote",
+                                {"symbol": symbol},
+                            )
+                            for symbol in symbols
+                        )
+                    )
+                )
+
+            return {
+                "answer": _format_live_quotes(asyncio.run(read_quotes())),
+                "model": selected_settings.fast,
+                "route": "fast",
+            }
+
+        graph = build_agent_graph(client, portfolio, selected_settings)
         state = graph.invoke(
             {
                 "question": question,
