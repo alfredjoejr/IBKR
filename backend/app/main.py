@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .agent import run_agent
 from .providers import BrokerError, DemoBroker, IBKRPaperBroker
+from .research import MAX_SYMBOLS, run_research
 
 load_dotenv()
 
@@ -29,6 +30,26 @@ class AssistantRequest(BaseModel):
         if not question:
             raise ValueError("Question must not be blank.")
         return question
+
+
+class ResearchRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+    symbols: list[str] | None = Field(default=None, min_length=1, max_length=MAX_SYMBOLS)
+
+    @field_validator("question")
+    @classmethod
+    def question_must_not_be_blank(cls, value: str) -> str:
+        question = value.strip()
+        if not question:
+            raise ValueError("Question must not be blank.")
+        return question
+
+    @field_validator("symbols")
+    @classmethod
+    def symbols_must_not_be_blank(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and any(not symbol.strip() for symbol in value):
+            raise ValueError("Ticker symbols must not be blank.")
+        return value
 
 
 class PortfolioService:
@@ -146,5 +167,41 @@ async def assistant(request: AssistantRequest) -> dict[str, str]:
             detail=(
                 "The assistant could not complete this request. Check the configured "
                 "Gemini models, API access, and network connection."
+            ),
+        ) from exc
+
+
+@app.post("/api/research")
+async def research(request: ResearchRequest) -> dict[str, Any]:
+    google_api_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    if not google_api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Gemini is not configured. Add GOOGLE_API_KEY to the backend .env file.",
+        )
+    finnhub_api_key = os.getenv("FINNHUB_API_KEY", "").strip()
+    if not finnhub_api_key:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Live research is not configured. Add FINNHUB_API_KEY to the "
+                "backend .env file."
+            ),
+        )
+    try:
+        return await run_research(
+            google_api_key,
+            finnhub_api_key,
+            request.question,
+            request.symbols,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (APIError, OSError, RuntimeError, TimeoutError) as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "The research brief could not be completed. Check the configured "
+                "Gemini model, API access, and network connection."
             ),
         ) from exc

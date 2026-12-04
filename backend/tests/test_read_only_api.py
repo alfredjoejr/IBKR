@@ -1,9 +1,12 @@
 import asyncio
+import time
 import os
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 from google import genai
 from google.genai import types
@@ -11,6 +14,13 @@ from google.genai import types
 from backend.app.agent import ModelSettings, RouteDecision, run_agent
 from backend.app.main import PortfolioService, app
 from backend.app.providers import DemoBroker, IBKRPaperBroker
+from backend.app.research import (
+    FinnhubResearchProvider,
+    ResearchProviderError,
+    _collect,
+    _normalize_symbols,
+    run_research,
+)
 
 
 class DemoBrokerTests(unittest.TestCase):
@@ -189,6 +199,311 @@ class AssistantEndpointTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), expected)
+
+
+class ResearchEndpointTests(unittest.TestCase):
+    def test_research_requires_both_server_side_provider_keys(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            response = TestClient(app).post(
+                "/api/research",
+                json={"question": "Research Apple", "symbols": ["AAPL"]},
+            )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("GOOGLE_API_KEY", response.json()["detail"])
+        with (
+            patch.dict(os.environ, {"GOOGLE_API_KEY": "google-test-key"}, clear=True),
+            TestClient(app) as client,
+        ):
+            response = client.post(
+                "/api/research",
+                json={"question": "Research Apple", "symbols": ["AAPL"]},
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("FINNHUB_API_KEY", response.json()["detail"])
+
+    def test_research_returns_structured_brief(self) -> None:
+        expected = {
+            "question": "Research Apple",
+            "symbols": ["AAPL"],
+            "generated_at": "2026-01-01T00:00:00+00:00",
+            "summary": "A neutral research summary.",
+            "sections": {
+                "news": [],
+                "market_signals": [],
+                "analyst_ratings": [],
+                "upcoming_catalysts": [],
+            },
+            "model": "research-model",
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {"GOOGLE_API_KEY": "google-test-key", "FINNHUB_API_KEY": "finnhub-test-key"},
+            ),
+            patch("backend.app.main.run_research", return_value=expected) as run,
+        ):
+            response = TestClient(app).post(
+                "/api/research",
+                json={"question": "Research Apple", "symbols": ["AAPL"]},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
+        run.assert_awaited_once_with(
+            "google-test-key",
+            "finnhub-test-key",
+            "Research Apple",
+            ["AAPL"],
+        )
+
+    def test_research_rejects_blank_question_and_invalid_symbol(self) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {"GOOGLE_API_KEY": "google-test-key", "FINNHUB_API_KEY": "finnhub-test-key"},
+            ),
+            TestClient(app) as client,
+        ):
+            blank = client.post(
+                "/api/research",
+                json={"question": " ", "symbols": ["AAPL"]},
+            )
+            invalid_symbol = client.post(
+                "/api/research",
+                json={"question": "Research this", "symbols": ["../account"]},
+            )
+
+        self.assertEqual(blank.status_code, 422)
+        self.assertEqual(invalid_symbol.status_code, 422)
+
+
+class FinnhubResearchProviderTests(unittest.TestCase):
+    def test_run_research_coordinates_all_specialists(self) -> None:
+        now = int(time.time())
+
+        class FakeModels:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def generate_content(self, **kwargs: object) -> SimpleNamespace:
+                self.calls.append(kwargs)
+                return SimpleNamespace(text="A neutral summary from current source data.")
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.models = FakeModels()
+
+            def __enter__(self) -> "FakeClient":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/company-news"):
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "headline": "Current company news",
+                            "url": "https://example.com/news",
+                            "datetime": now,
+                        }
+                    ],
+                )
+            if request.url.path.endswith("/quote"):
+                return httpx.Response(200, json={"c": 100, "t": now})
+            if request.url.path.endswith("/stock/candle"):
+                return httpx.Response(
+                    200,
+                    json={"s": "no_data", "c": [], "v": [], "t": []},
+                )
+            if request.url.path.endswith("/stock/recommendation"):
+                return httpx.Response(200, json=[])
+            return httpx.Response(200, json={"earningsCalendar": []})
+
+        fake_model_client = FakeClient()
+        mock_http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        with (
+            patch(
+                "backend.app.research.genai.Client",
+                return_value=fake_model_client,
+            ),
+            patch(
+                "backend.app.research.httpx.AsyncClient",
+                return_value=mock_http_client,
+            ),
+        ):
+            result = asyncio.run(
+                run_research(
+                    "google-test-key",
+                    "finnhub-test-key",
+                    "Research Apple",
+                    ["AAPL"],
+                )
+            )
+        asyncio.run(mock_http_client.aclose())
+
+        self.assertEqual(result["symbols"], ["AAPL"])
+        self.assertIn("A neutral summary", result["summary"])
+        self.assertEqual(
+            set(result["sections"]),
+            {"news", "market_signals", "analyst_ratings", "upcoming_catalysts"},
+        )
+        self.assertEqual(result["sections"]["news"][0]["status"], "available")
+        self.assertEqual(result["sections"]["market_signals"][0]["current_price"], 100)
+        self.assertEqual(len(fake_model_client.models.calls), 1)
+
+    def test_news_includes_original_url_and_published_timestamp(self) -> None:
+        now = int(time.time())
+
+        async def run() -> dict[str, object]:
+            def handler(request: httpx.Request) -> httpx.Response:
+                self.assertEqual(request.url.params["symbol"], "AAPL")
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "headline": "Company update",
+                            "summary": "Reported update.",
+                            "source": "Example News",
+                            "url": "https://example.com/article",
+                            "datetime": now,
+                        }
+                    ],
+                )
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                provider = FinnhubResearchProvider(client, "test-key")
+                return await provider.news("AAPL")
+
+        result = asyncio.run(run())
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["freshness"], "fresh")
+        self.assertEqual(
+            result["items"][0]["source_url"],
+            "https://example.com/article",
+        )
+        self.assertIsNotNone(result["items"][0]["published_at"])
+        self.assertNotIn("test-key", result["source_url"])
+
+    def test_market_signals_calculate_volume_and_map_from_parameter(self) -> None:
+        now = int(time.time())
+        timestamps = list(range(now - 22 * 86400, now, 86400))[-21:]
+        candles = {
+            "s": "ok",
+            "t": timestamps,
+            "c": [100 + index for index in range(21)],
+            "v": [100] * 20 + [200],
+        }
+
+        async def run() -> dict[str, object]:
+            def handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/quote"):
+                    return httpx.Response(
+                        200,
+                        json={"c": 120, "d": 1, "dp": 0.84, "t": now},
+                    )
+                self.assertLess(int(request.url.params["from"]), timestamps[0])
+                self.assertNotIn("_from", request.url.params)
+                return httpx.Response(200, json=candles)
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                provider = FinnhubResearchProvider(client, "test-key")
+                return await provider.market_signals("AAPL")
+
+        result = asyncio.run(run())
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["latest_volume_vs_20_day_average"], 2)
+        self.assertAlmostEqual(result["latest_daily_return_pct"], 1 / 119 * 100)
+
+    def test_analyst_trends_and_earnings_catalysts_include_source_metadata(self) -> None:
+        async def run() -> tuple[dict[str, object], dict[str, object]]:
+            def handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/stock/recommendation"):
+                    return httpx.Response(
+                        200,
+                        json=[
+                            {
+                                "period": datetime.now(timezone.utc)
+                                .date()
+                                .replace(day=1)
+                                .isoformat(),
+                                "strongBuy": 2,
+                                "buy": 3,
+                                "hold": 1,
+                                "sell": 0,
+                                "strongSell": 0,
+                            }
+                        ],
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "earningsCalendar": [
+                            {
+                                "symbol": "AAPL",
+                                "date": (
+                                    datetime.now(timezone.utc).date()
+                                    + timedelta(days=10)
+                                ).isoformat(),
+                                "hour": "amc",
+                                "quarter": 4,
+                                "year": 2026,
+                                "epsEstimate": 2.5,
+                                "revenueEstimate": 1000000,
+                            }
+                        ]
+                    },
+                )
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                provider = FinnhubResearchProvider(client, "test-key")
+                return (
+                    await provider.analyst_ratings("AAPL"),
+                    await provider.upcoming_catalysts("AAPL"),
+                )
+
+        analyst, catalysts = asyncio.run(run())
+        self.assertEqual(analyst["status"], "available")
+        self.assertEqual(analyst["ratings"][0]["strong_buy"], 2)
+        self.assertIsNotNone(analyst["observed_at"])
+        self.assertEqual(
+            catalysts["events"][0]["date"],
+            (datetime.now(timezone.utc).date() + timedelta(days=10)).isoformat(),
+        )
+        self.assertIn("earnings", catalysts["scope"].lower())
+        self.assertIsNotNone(catalysts["retrieved_at"])
+
+    def test_provider_failure_is_reported_for_its_section(self) -> None:
+        async def run() -> dict[str, object]:
+            def handler(_: httpx.Request) -> httpx.Response:
+                return httpx.Response(401)
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                provider = FinnhubResearchProvider(client, "bad-key")
+                return (await _collect(provider, provider.news, "news", ["AAPL"]))[0]
+
+        result = asyncio.run(run())
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["category"], "news")
+        self.assertIn("HTTP 401", result["error"])
+
+    def test_symbols_are_normalized_deduplicated_and_validated(self) -> None:
+        self.assertEqual(_normalize_symbols([" aapl ", "AAPL", "msft"]), ["AAPL", "MSFT"])
+        with self.assertRaises(ValueError):
+            _normalize_symbols(["../account"])
 
 
 class IBKRPaperBrokerTests(unittest.TestCase):
