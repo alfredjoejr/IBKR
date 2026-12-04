@@ -1010,8 +1010,9 @@ h1 {
   overflow: hidden;
 }
 
-.assistant-shell .page-heading {
-  flex: 0 0 auto;
+.assistant-shell .assistant-layout {
+  max-width: none;
+  margin: 0;
 }
 
 .assistant-transcript {
