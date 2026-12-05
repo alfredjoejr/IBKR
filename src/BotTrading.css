@@ -147,7 +147,8 @@
   font-weight: 600;
 }
 
-.bot-settings-grid input {
+.bot-settings-grid input,
+.bot-settings-grid select {
   width: 100%;
   min-height: 36px;
   padding: 0 10px;
@@ -159,11 +160,13 @@
   font: inherit;
 }
 
-.bot-settings-grid input:focus {
+.bot-settings-grid input:focus,
+.bot-settings-grid select:focus {
   border-color: var(--accent-text);
 }
 
-.bot-settings-grid input:disabled {
+.bot-settings-grid input:disabled,
+.bot-settings-grid select:disabled {
   opacity: 0.65;
 }
 
@@ -290,6 +293,105 @@
 .bot-empty-activity {
   margin: 0;
   font-size: 11px;
+}
+
+.bot-calc-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  padding: 6px 10px;
+  font-size: 11px;
+}
+
+.bot-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.bot-checkbox input {
+  accent-color: var(--accent);
+}
+
+.bot-preview-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--stroke);
+  border-radius: 6px;
+  background: #171b26;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.bot-preview-strip strong {
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.bot-ladder {
+  display: grid;
+  gap: 6px;
+}
+
+.bot-rung {
+  display: grid;
+  grid-template-columns: 44px 96px minmax(0, 1fr) 84px;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--stroke);
+  border-radius: 6px;
+  background: #171b26;
+  font-size: 12px;
+}
+
+.bot-rung-index {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.bot-rung-price {
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.bot-rung-status {
+  color: var(--text);
+  font-size: 11px;
+}
+
+.bot-rung-qty {
+  text-align: right;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bot-rung.rung-holding {
+  border-color: rgba(34, 197, 94, 0.35);
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.bot-rung.rung-holding .bot-rung-status {
+  color: var(--green);
+}
+
+.bot-rung.rung-stop-loss {
+  border-color: rgba(242, 54, 69, 0.35);
+  background: rgba(242, 54, 69, 0.08);
+}
+
+.bot-rung.rung-stop-loss .bot-rung-index,
+.bot-rung.rung-stop-loss .bot-rung-status {
+  color: var(--red, #f23645);
 }
 
 @media (max-width: 850px) {

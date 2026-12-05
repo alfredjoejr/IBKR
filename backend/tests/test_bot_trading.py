@@ -14,6 +14,8 @@ from backend.app.bot_trading import (
     IBKRExecutionSession,
     PaperBotManager,
     QuoteCache,
+    build_grid_levels,
+    compute_atr_grid,
     is_fresh_quote,
     trend_signal,
 )
@@ -575,5 +577,319 @@ class IBKRExecutionSafetyTests(unittest.TestCase):
 
             self.assertEqual(fake.cancelled, [bot_order])
             self.assertEqual(manual_trade.orderStatus.status, "Submitted")
+
+        asyncio.run(run())
+
+
+class GridTradingBotTests(unittest.TestCase):
+    def test_build_grid_levels_and_compute_atr_grid(self) -> None:
+        levels = build_grid_levels(Decimal("90.00"), Decimal("110.00"), 5)
+        self.assertEqual(
+            levels,
+            [
+                Decimal("90.00"),
+                Decimal("95.00"),
+                Decimal("100.00"),
+                Decimal("105.00"),
+                Decimal("110.00"),
+            ],
+        )
+
+        highs = [Decimal("102"), Decimal("104"), Decimal("103"), Decimal("105")]
+        lows = [Decimal("98"), Decimal("99"), Decimal("98"), Decimal("99")]
+        closes = [Decimal("100"), Decimal("101"), Decimal("100"), Decimal("102")]
+        grid = compute_atr_grid(highs, lows, closes, Decimal("102"), grid_levels=6)
+        self.assertLess(grid["lower_price"], Decimal("102"))
+        self.assertGreater(grid["upper_price"], Decimal("102"))
+        self.assertLess(grid["stop_loss_price"], grid["lower_price"])
+        self.assertEqual(grid["grid_levels"], 6)
+        self.assertEqual(len(grid["levels"]), 6)
+
+    def test_grid_configuration_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            BotConfiguration(strategy="grid", grid_mode="manual", budget=Decimal("50"))
+        with self.assertRaises(ValueError):
+            BotConfiguration(
+                strategy="grid",
+                grid_mode="manual",
+                lower_price=Decimal("120.00"),
+                upper_price=Decimal("100.00"),
+            )
+        with self.assertRaises(ValueError):
+            BotConfiguration(
+                strategy="grid",
+                grid_mode="manual",
+                lower_price=Decimal("90.00"),
+                upper_price=Decimal("110.00"),
+                stop_loss_price=Decimal("95.00"),
+            )
+        with self.assertRaises(ValueError):
+            BotConfiguration(symbol="../BAD", strategy="grid")
+        with self.assertRaises(ValueError):
+            BotConfiguration(budget=Decimal("1000"), strategy="grid")
+
+    def test_grid_buys_on_dip_sells_on_bounce_and_tracks_pnl(self) -> None:
+        async def run() -> None:
+            now = datetime.now(timezone.utc)
+            prices = iter([95.00, 101.00])
+            held_qty = Decimal("0")
+
+            async def fetch_quote(symbol: str) -> dict[str, object]:
+                current = next(prices)
+                return {
+                    "symbol": symbol,
+                    "current_price": current,
+                    "observed_at": (now + timedelta(seconds=1)).isoformat(),
+                    "retrieved_at": now.isoformat(),
+                }
+
+            async def positions() -> list[dict[str, object]]:
+                if held_qty <= 0:
+                    return []
+                return [
+                    {
+                        "symbol": "AAPL",
+                        "quantity": held_qty,
+                        "sec_type": "STK",
+                        "account": "DU123456",
+                    }
+                ]
+
+            async def place_order(
+                side: str,
+                symbol: str,
+                qty: Decimal,
+                limit_price: Decimal,
+                _order_ref: str,
+            ) -> str:
+                nonlocal held_qty
+                self.assertEqual(symbol, "AAPL")
+                if side == "BUY":
+                    held_qty += qty
+                else:
+                    held_qty -= qty
+                return "Filled"
+
+            session = SimpleNamespace(
+                account="DU123456",
+                positions=AsyncMock(side_effect=positions),
+                bot_orders=AsyncMock(return_value=[]),
+                cancel_bot_orders=AsyncMock(),
+                place_order=AsyncMock(side_effect=place_order),
+            )
+            manager = _ready_manager(AsyncMock(side_effect=fetch_quote))
+            manager._session = session
+            manager._owner_id = "user-1"
+            manager._order_ref = "GF-BOT-gridtest000001"
+            manager._settings = BotConfiguration(
+                symbol="AAPL",
+                strategy="grid",
+                budget=Decimal("100.00"),
+                cache_ttl_seconds=2,
+                grid_mode="manual",
+                grid_levels=5,
+                lower_price=Decimal("90.00"),
+                upper_price=Decimal("110.00"),
+                stop_loss_price=Decimal("85.00"),
+            )
+            manager._state["symbol"] = "AAPL"
+            manager._state["strategy"] = "grid"
+            manager._state["grid_mode"] = "manual"
+            manager._state["grid_levels"] = 5
+            manager._state["lower_price"] = "90.00"
+            manager._state["upper_price"] = "110.00"
+            manager._state["stop_loss_price"] = "85.00"
+
+            await manager.evaluate_once()
+            after_buy = await manager.snapshot()
+            self.assertEqual(after_buy["metrics"]["grid_buys"], 1)
+            self.assertEqual(after_buy["state"], "running")
+            self.assertGreater(Decimal(after_buy["bot_held_quantity"]), Decimal("0"))
+
+            manager._quote_cache._loaded_at.clear()
+            await manager.evaluate_once()
+            after_sell = await manager.snapshot()
+            self.assertEqual(after_sell["metrics"]["grid_sells"], 1)
+            self.assertEqual(Decimal(after_sell["bot_held_quantity"]), Decimal("0"))
+            self.assertGreater(Decimal(after_sell["realized_pnl"]), Decimal("0"))
+            self.assertEqual(after_sell["state"], "running")
+
+        asyncio.run(run())
+
+    def test_hard_stop_loss_cancels_orders_flattens_and_pauses(self) -> None:
+        async def run() -> None:
+            now = datetime.now(timezone.utc)
+            session = SimpleNamespace(
+                account="DU123456",
+                positions=AsyncMock(
+                    return_value=[
+                        {
+                            "symbol": "NVDA",
+                            "quantity": Decimal("0.500000"),
+                            "sec_type": "STK",
+                            "account": "DU123456",
+                        }
+                    ]
+                ),
+                bot_orders=AsyncMock(return_value=[]),
+                cancel_bot_orders=AsyncMock(),
+                place_order=AsyncMock(return_value="Filled"),
+            )
+            manager = _ready_manager(
+                AsyncMock(
+                    return_value={
+                        "symbol": "NVDA",
+                        "current_price": 80.00,
+                        "observed_at": now.isoformat(),
+                        "retrieved_at": now.isoformat(),
+                    }
+                )
+            )
+            manager._session = session
+            manager._owner_id = "user-1"
+            manager._order_ref = "GF-BOT-stoptest000001"
+            manager._settings = BotConfiguration(
+                symbol="NVDA",
+                strategy="grid",
+                budget=Decimal("100.00"),
+                grid_mode="manual",
+                grid_levels=4,
+                lower_price=Decimal("90.00"),
+                upper_price=Decimal("120.00"),
+                stop_loss_price=Decimal("85.00"),
+                stop_loss_flatten=True,
+            )
+            manager._state["symbol"] = "NVDA"
+            manager._state["strategy"] = "grid"
+            manager._state["stop_loss_price"] = "85.00"
+            manager._state["bot_held_quantity"] = "0.500000"
+            manager._state["grid_rungs"] = [
+                {
+                    "index": 0,
+                    "price": "90.00",
+                    "status": "holding",
+                    "filled_quantity": "0.500000",
+                    "entry_price": "90.00",
+                    "target_sell_price": "100.00",
+                },
+                {
+                    "index": 1,
+                    "price": "100.00",
+                    "status": "sell_only",
+                    "filled_quantity": "0",
+                    "entry_price": None,
+                    "target_sell_price": None,
+                },
+            ]
+
+            await manager.evaluate_once()
+            snapshot = await manager.snapshot()
+            session.cancel_bot_orders.assert_awaited_once()
+            session.place_order.assert_awaited_once()
+            side, sym, qty, _limit, _ref = session.place_order.await_args.args
+            self.assertEqual((side, sym, qty), ("SELL", "NVDA", Decimal("0.500000")))
+            self.assertEqual(snapshot["state"], "paused")
+            self.assertEqual(snapshot["metrics"]["stop_loss_triggers"], 1)
+            self.assertEqual(Decimal(snapshot["bot_held_quantity"]), Decimal("0"))
+
+        asyncio.run(run())
+
+    def test_manual_position_in_custom_symbol_pauses_without_trading(self) -> None:
+        async def run() -> None:
+            now = datetime.now(timezone.utc)
+            session = SimpleNamespace(
+                account="DU123456",
+                positions=AsyncMock(
+                    return_value=[
+                        {
+                            "symbol": "AAPL",
+                            "quantity": Decimal("5"),
+                            "sec_type": "STK",
+                            "account": "DU123456",
+                        }
+                    ]
+                ),
+                bot_orders=AsyncMock(return_value=[]),
+                cancel_bot_orders=AsyncMock(),
+                place_order=AsyncMock(),
+            )
+            manager = _ready_manager(
+                AsyncMock(
+                    return_value={
+                        "symbol": "AAPL",
+                        "current_price": 190.0,
+                        "observed_at": now.isoformat(),
+                        "retrieved_at": now.isoformat(),
+                    }
+                )
+            )
+            manager._session = session
+            manager._owner_id = "user-1"
+            manager._order_ref = "GF-BOT-manualtest001"
+            manager._settings = BotConfiguration(
+                symbol="AAPL",
+                strategy="grid",
+                budget=Decimal("100.00"),
+                grid_mode="manual",
+                grid_levels=4,
+                lower_price=Decimal("180.00"),
+                upper_price=Decimal("210.00"),
+            )
+            manager._state["symbol"] = "AAPL"
+            manager._state["strategy"] = "grid"
+
+            await manager.evaluate_once()
+            snapshot = await manager.snapshot()
+            self.assertEqual(snapshot["state"], "paused")
+            self.assertEqual(snapshot["metrics"]["manual_position_blocks"], 1)
+            session.place_order.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_session_place_order_supports_sell_and_custom_symbol(self) -> None:
+        async def run() -> None:
+            order = SimpleNamespace(
+                clientId=29,
+                account=None,
+                orderRef="",
+                tif="",
+                outsideRth=True,
+            )
+            trade = SimpleNamespace(orderStatus=SimpleNamespace(status="Filled"))
+
+            class FakeIB:
+                async def qualifyContractsAsync(self, contract: object) -> list[object]:
+                    return [contract]
+
+                def placeOrder(self, _contract: object, _placed_order: object) -> object:
+                    return trade
+
+                def isConnected(self) -> bool:
+                    return True
+
+            session = IBKRExecutionSession(
+                host="127.0.0.1",
+                port=4002,
+                client_id=29,
+            )
+            session.ib = FakeIB()
+            session.account = "DU123456"
+            with (
+                patch("ib_async.Stock") as stock_cls,
+                patch("ib_async.LimitOrder", return_value=order) as limit_order,
+            ):
+                result = await session.place_order(
+                    "SELL",
+                    "NVDA",
+                    Decimal("0.25"),
+                    Decimal("120.50"),
+                    "GF-BOT-0123456789abcdef0123",
+                )
+
+            stock_cls.assert_called_once_with("NVDA", "SMART", "USD")
+            limit_order.assert_called_once_with("SELL", 0.25, 120.5)
+            self.assertEqual(result, "Filled")
+            self.assertEqual(order.tif, "DAY")
+            self.assertFalse(order.outsideRth)
 
         asyncio.run(run())

@@ -6,7 +6,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -1162,6 +1162,7 @@ class AuthSecurityTests(unittest.TestCase):
                 client.post("/api/assistant", json={"question": "Price of AAPL?"}),
                 client.post("/api/research", json={"question": "Research AAPL", "symbols": ["AAPL"]}),
                 client.get("/api/bot/status"),
+                client.get("/api/bot/grid-preview?symbol=MSFT"),
                 client.get("/api/bot/events"),
                 client.post("/api/bot/start", json={}),
                 client.post("/api/bot/stop"),
@@ -1247,3 +1248,30 @@ class AuthSecurityTests(unittest.TestCase):
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(ok.json(), {"symbols": ["AAPL", "HSBA.L"]})
         save_mock.assert_awaited_once()
+
+    def test_grid_preview_endpoint_returns_atr_grid_when_authenticated(self) -> None:
+        app.dependency_overrides[require_authenticated_user] = _fake_user
+        mock_preview = {
+            "symbol": "AAPL",
+            "source": "Yahoo Finance",
+            "current_price": "200.00",
+            "atr_14": "4.00",
+            "lower_price": "190.00",
+            "upper_price": "210.00",
+            "grid_step": "4.00",
+            "stop_loss_price": "186.00",
+            "grid_levels": 6,
+            "levels": ["190.00", "194.00", "198.00", "202.00", "206.00", "210.00"],
+        }
+        try:
+            with patch(
+                "backend.app.main.preview_auto_grid",
+                new=AsyncMock(return_value=mock_preview),
+            ):
+                res = TestClient(app).get("/api/bot/grid-preview?symbol=AAPL&grid_levels=6")
+        finally:
+            app.dependency_overrides.clear()
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["symbol"], "AAPL")
+        self.assertEqual(res.json()["grid_levels"], 6)

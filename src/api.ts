@@ -33,11 +33,41 @@ export type DashboardData = {
   equity_curve: HistoryPoint[]
 }
 
+export type GridRung = {
+  index: number
+  price: string
+  status: 'waiting_buy' | 'holding' | 'sell_only'
+  filled_quantity: string
+  entry_price: string | null
+  target_sell_price: string | null
+}
+
+export type GridPreview = {
+  symbol: string
+  source: string
+  current_price: string
+  atr_14: string
+  lower_price: string
+  upper_price: string
+  grid_step: string
+  stop_loss_price: string
+  grid_levels: number
+  levels: string[]
+}
+
 export type PaperBotSettings = {
+  symbol: string
+  strategy: 'grid' | 'trend'
   budget: number
   poll_interval_seconds: number
   cache_ttl_seconds: number
   trend_window: number
+  grid_mode: 'auto' | 'manual'
+  grid_levels: number
+  lower_price?: number
+  upper_price?: number
+  stop_loss_price?: number
+  stop_loss_flatten: boolean
 }
 
 export type PaperBotStatus = {
@@ -50,11 +80,22 @@ export type PaperBotStatus = {
     | 'stopping'
     | 'stopping_unknown'
     | 'unknown'
-  symbol: 'MSFT'
+  symbol: string
+  strategy: 'grid' | 'trend'
   budget: string
   poll_interval_seconds: number
   cache_ttl_seconds: number
   trend_window: number
+  grid_mode: 'auto' | 'manual'
+  grid_levels: number
+  lower_price: string | null
+  upper_price: string | null
+  stop_loss_price: string | null
+  stop_loss_flatten: boolean
+  last_price: string | null
+  realized_pnl: string
+  bot_held_quantity: string
+  grid_rungs: GridRung[]
   started_at: string | null
   updated_at: string
   last_evaluation_at: string | null
@@ -68,6 +109,9 @@ export type PaperBotStatus = {
     manual_position_blocks: number
     order_attempts: number
     order_errors: number
+    grid_buys: number
+    grid_sells: number
+    stop_loss_triggers: number
     last_latency_ms: number | null
   }
   persistence_status: string
@@ -197,6 +241,14 @@ export function getDashboard() {
 
 export function getPaperBotStatus() {
   return request<PaperBotStatus>('/api/bot/status')
+}
+
+export function getBotGridPreview(symbol: string, gridLevels: number) {
+  const params = new URLSearchParams({
+    symbol: symbol.trim().toUpperCase(),
+    grid_levels: String(gridLevels),
+  })
+  return request<GridPreview>(`/api/bot/grid-preview?${params.toString()}`)
 }
 
 export function startPaperBot(settings: PaperBotSettings) {

@@ -25,6 +25,7 @@ from .bot_trading import (
     BotSafetyError,
     BotStoreError,
     bot_manager,
+    preview_auto_grid,
 )
 from .providers import BrokerError, IBKRPaperBroker, fetch_finnhub_quote
 from .research import MAX_SYMBOLS, FinnhubResearchProvider, ResearchProviderError, run_research
@@ -277,6 +278,20 @@ async def paper_bot_status(
     return await bot_manager.status_for(user)
 
 
+@app.get("/api/bot/grid-preview")
+async def paper_bot_grid_preview(
+    symbol: str = "MSFT",
+    grid_levels: int = 6,
+    _user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    try:
+        return await preview_auto_grid(symbol, grid_levels=grid_levels)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except BrokerError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @app.post("/api/bot/start")
 async def paper_bot_start(
     settings: BotConfiguration,
@@ -290,6 +305,8 @@ async def paper_bot_start(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except BotStoreError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BrokerError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/api/bot/stop")
