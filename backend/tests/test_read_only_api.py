@@ -837,6 +837,30 @@ class IBKRPaperBrokerTests(unittest.TestCase):
         self.assertEqual(summary["buying_power"], 1002509.93)
         self.assertEqual(summary["currency"], "USD")
 
+    def test_connect_failure_always_calls_disconnect_even_when_not_connected(self) -> None:
+        disconnected = {"called": False}
+
+        class FailingIB:
+            async def connectAsync(self, _host: str, _port: int, **_kwargs: object) -> None:
+                raise ConnectionError("connect failed mid-handshake")
+
+            def isConnected(self) -> bool:
+                return False
+
+            def disconnect(self) -> None:
+                disconnected["called"] = True
+
+        broker = IBKRPaperBroker("127.0.0.1", 4002, 25)
+        original_ib = __import__("ib_async").IB
+        __import__("ib_async").IB = FailingIB
+        try:
+            with self.assertRaises(BrokerError):
+                asyncio.run(broker.get_account_summary())
+        finally:
+            __import__("ib_async").IB = original_ib
+
+        self.assertTrue(disconnected["called"])
+
 
 class WatchlistTests(unittest.TestCase):
     def setUp(self) -> None:

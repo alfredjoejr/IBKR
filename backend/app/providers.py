@@ -233,8 +233,10 @@ class IBKRPaperBroker:
                     )
                     return await asyncio.wait_for(operation(ib), timeout=10)
                 finally:
-                    if ib.isConnected():
+                    try:
                         ib.disconnect()
+                    except Exception:
+                        pass
         except BrokerError:
             raise
         except (ConnectionError, OSError, TimeoutError, RequestError) as exc:

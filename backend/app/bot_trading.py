@@ -431,7 +431,10 @@ class IBKRExecutionSession:
         ib, self.ib = self.ib, None
         self.account = None
         if ib is not None:
-            ib.disconnect()
+            try:
+                ib.disconnect()
+            except Exception:
+                pass
 
     async def close(self) -> None:
         try:
