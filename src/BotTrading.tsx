@@ -31,6 +31,7 @@ const initialSettings: PaperBotSettings = {
   grid_mode: 'auto',
   grid_levels: 6,
   stop_loss_flatten: true,
+  above_spot_mode: 'dip_only',
 }
 
 const stateLabels: Record<PaperBotStatus['state'], string> = {
@@ -46,6 +47,7 @@ const stateLabels: Record<PaperBotStatus['state'], string> = {
 
 const rungStatusLabels: Record<GridRung['status'], string> = {
   waiting_buy: 'Waiting buy',
+  above_spot: 'Above spot · arms on rally',
   holding: 'Holding',
   sell_only: 'Top cap',
 }
@@ -164,18 +166,34 @@ function BotTrading() {
     ? [...status.grid_rungs].reverse()
     : preview
       ? [...preview.levels]
-          .map((price, index, all) => ({
-            index,
-            price,
-            status: (index === all.length - 1 ? 'sell_only' : 'waiting_buy') as GridRung['status'],
-            filled_quantity: '0',
-            entry_price: null,
-            target_sell_price: index === all.length - 1 ? null : all[index + 1],
-          }))
+          .map((price, index, all) => {
+            const isTop = index === all.length - 1
+            const isAboveSpot =
+              !isTop &&
+              settings.above_spot_mode === 'dip_only' &&
+              Number(price) > Number(preview.current_price)
+            const rungStatus: GridRung['status'] = isTop
+              ? 'sell_only'
+              : isAboveSpot
+                ? 'above_spot'
+                : 'waiting_buy'
+            return {
+              index,
+              price,
+              status: rungStatus,
+              filled_quantity: '0',
+              entry_price: null,
+              target_sell_price: isTop ? null : all[index + 1],
+            }
+          })
           .reverse()
       : []
 
   const displayedStopLoss = status?.stop_loss_price ?? preview?.stop_loss_price ?? null
+  const buyRungCount = Math.max(1, settings.grid_levels - 1)
+  const perRungBudget = Number.isFinite(settings.budget)
+    ? (settings.budget / buyRungCount).toFixed(2)
+    : '0.00'
 
   return (
     <section className="bot-page">
@@ -281,7 +299,7 @@ function BotTrading() {
               <input
                 type="number"
                 min="5"
-                max="500"
+                max="5000"
                 step="0.01"
                 value={settings.budget}
                 disabled={active || busy}
@@ -292,7 +310,26 @@ function BotTrading() {
                   }))
                 }
               />
-              <small>Split across buy rungs. USD 5–500 cap.</small>
+              <small>~${perRungBudget}/rung across {buyRungCount} buy rungs (max $5,000).</small>
+            </label>
+
+            <label>
+              Above-spot rungs
+              <select
+                value={settings.above_spot_mode}
+                disabled={active || busy}
+                onChange={(event) =>
+                  setSettings((current) => ({
+                    ...current,
+                    above_spot_mode:
+                      event.target.value === 'seed_once' ? 'seed_once' : 'dip_only',
+                  }))
+                }
+              >
+                <option value="dip_only">Dip-only (wait for pullback)</option>
+                <option value="seed_once">Seed once (1 combined buy at spot)</option>
+              </select>
+              <small>Controls rungs initialized above current price.</small>
             </label>
 
             <label>
@@ -465,6 +502,16 @@ function BotTrading() {
           <div className="bot-runtime-meta">
             <span>Symbol <strong>{status?.symbol ?? settings.symbol}</strong></span>
             <span>Mode <strong>{status?.grid_mode ?? settings.grid_mode}</strong></span>
+            <span>
+              Market hours{' '}
+              <strong>
+                {status?.market_hours_open === true
+                  ? 'Open (US RTH)'
+                  : status?.market_hours_open === false
+                    ? 'Closed (waiting for RTH)'
+                    : 'US RTH (09:30–16:00 ET)'}
+              </strong>
+            </span>
             <span>Stop triggers <strong>{status?.metrics.stop_loss_triggers ?? 0}</strong></span>
             <span>Persistence <strong>{status?.persistence_status ?? '—'}</strong></span>
           </div>

@@ -384,6 +384,14 @@
   color: var(--green);
 }
 
+.bot-rung.rung-above_spot {
+  opacity: 0.72;
+}
+
+.bot-rung.rung-above_spot .bot-rung-status {
+  color: var(--muted);
+}
+
 .bot-rung.rung-stop-loss {
   border-color: rgba(242, 54, 69, 0.35);
   background: rgba(242, 54, 69, 0.08);

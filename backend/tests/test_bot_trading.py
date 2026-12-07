@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from zoneinfo import ZoneInfo
 
 from backend.app.bot_trading import (
     BotConfiguration,
@@ -17,6 +18,7 @@ from backend.app.bot_trading import (
     build_grid_levels,
     compute_atr_grid,
     is_fresh_quote,
+    is_us_regular_trading_hours,
     trend_signal,
 )
 from backend.app.providers import BrokerError
@@ -24,6 +26,8 @@ from backend.app.providers import BrokerError
 
 def _ready_manager(
     quote_fetcher: AsyncMock,
+    *,
+    rth_open: bool = True,
 ) -> PaperBotManager:
     store = SimpleNamespace(
         save=AsyncMock(),
@@ -31,6 +35,7 @@ def _ready_manager(
     )
     manager = PaperBotManager(
         quote_fetcher=quote_fetcher,
+        rth_checker=lambda: rth_open,
         state_store=store,
     )
     manager._state["persistence_status"] = "saved"
@@ -487,7 +492,9 @@ class IBKRExecutionSafetyTests(unittest.TestCase):
                 outsideRth=True,
             )
             captured: dict[str, object] = {}
-            trade = SimpleNamespace(orderStatus=SimpleNamespace(status="Filled"))
+            trade = SimpleNamespace(
+                orderStatus=SimpleNamespace(status="Filled", avgFillPrice=120.42)
+            )
 
             class FakeIB:
                 async def qualifyContractsAsync(self, contract: object) -> list[object]:
@@ -626,7 +633,7 @@ class GridTradingBotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             BotConfiguration(symbol="../BAD", strategy="grid")
         with self.assertRaises(ValueError):
-            BotConfiguration(budget=Decimal("1000"), strategy="grid")
+            BotConfiguration(budget=Decimal("6000"), strategy="grid")
 
     def test_grid_buys_on_dip_sells_on_bounce_and_tracks_pnl(self) -> None:
         async def run() -> None:
@@ -855,7 +862,9 @@ class GridTradingBotTests(unittest.TestCase):
                 tif="",
                 outsideRth=True,
             )
-            trade = SimpleNamespace(orderStatus=SimpleNamespace(status="Filled"))
+            trade = SimpleNamespace(
+                orderStatus=SimpleNamespace(status="Filled", avgFillPrice=120.42)
+            )
 
             class FakeIB:
                 async def qualifyContractsAsync(self, contract: object) -> list[object]:
@@ -889,7 +898,223 @@ class GridTradingBotTests(unittest.TestCase):
             stock_cls.assert_called_once_with("NVDA", "SMART", "USD")
             limit_order.assert_called_once_with("SELL", 0.25, 120.5)
             self.assertEqual(result, "Filled")
+            self.assertEqual(session.last_fill_price, Decimal("120.42"))
             self.assertEqual(order.tif, "DAY")
             self.assertFalse(order.outsideRth)
+
+        asyncio.run(run())
+
+    def test_grid_budget_allows_up_to_5000_while_trend_caps_at_100(self) -> None:
+        cfg = BotConfiguration(strategy="grid", budget=Decimal("2000.00"))
+        self.assertEqual(cfg.budget, Decimal("2000.00"))
+        with self.assertRaises(ValueError):
+            BotConfiguration(strategy="grid", budget=Decimal("6000.00"))
+        with self.assertRaises(ValueError):
+            BotConfiguration(strategy="trend", budget=Decimal("1000.00"))
+
+    def test_us_rth_checker_handles_open_closed_and_weekend(self) -> None:
+        eastern = ZoneInfo("America/New_York")
+        # 2026-12-07 is a Monday
+        self.assertTrue(is_us_regular_trading_hours(datetime(2026, 12, 7, 10, 0, tzinfo=eastern)))
+        self.assertFalse(is_us_regular_trading_hours(datetime(2026, 12, 7, 9, 29, tzinfo=eastern)))
+        self.assertFalse(is_us_regular_trading_hours(datetime(2026, 12, 7, 16, 0, tzinfo=eastern)))
+        # 2026-12-05 is a Saturday
+        self.assertFalse(is_us_regular_trading_hours(datetime(2026, 12, 5, 12, 0, tzinfo=eastern)))
+
+    def test_closed_market_hours_skips_orders_without_error(self) -> None:
+        async def run() -> None:
+            now = datetime.now(timezone.utc)
+            session = SimpleNamespace(
+                account="DU123456",
+                positions=AsyncMock(return_value=[]),
+                bot_orders=AsyncMock(return_value=[]),
+                cancel_bot_orders=AsyncMock(),
+                place_order=AsyncMock(),
+            )
+            manager = _ready_manager(
+                AsyncMock(
+                    return_value={
+                        "symbol": "MSFT",
+                        "current_price": 450.0,
+                        "observed_at": now.isoformat(),
+                        "retrieved_at": now.isoformat(),
+                    }
+                ),
+                rth_open=False,
+            )
+            manager._session = session
+            manager._owner_id = "user-1"
+            manager._settings = BotConfiguration(
+                symbol="MSFT",
+                strategy="grid",
+                budget=Decimal("500.00"),
+                grid_mode="manual",
+                grid_levels=4,
+                lower_price=Decimal("420.00"),
+                upper_price=Decimal("480.00"),
+            )
+
+            await manager.evaluate_once()
+            await manager.evaluate_once()
+            snapshot = await manager.snapshot()
+            self.assertEqual(snapshot["state"], "running")
+            self.assertIs(snapshot["market_hours_open"], False)
+            self.assertEqual(snapshot["metrics"]["order_errors"], 0)
+            session.place_order.assert_not_awaited()
+            waiting_msgs = [
+                item for item in snapshot["activity"] if "regular trading hours closed" in item["event"]
+            ]
+            self.assertEqual(len(waiting_msgs), 1)
+
+        asyncio.run(run())
+
+    def test_dip_only_ignores_above_spot_until_rally_then_buys_pullback(self) -> None:
+        async def run() -> None:
+            now = datetime.now(timezone.utc)
+            # Spot starts at 96: grid [90, 95, 100, 105, 110].
+            # 100 and 105 start as above_spot, so 96 triggers no buy; 102 arms 100; 99 buys rung #2 (100)!
+            prices = iter([96.0, 102.0, 99.0])
+
+            async def fetch_quote(symbol: str) -> dict[str, object]:
+                return {
+                    "symbol": symbol,
+                    "current_price": next(prices),
+                    "observed_at": (now + timedelta(seconds=1)).isoformat(),
+                    "retrieved_at": now.isoformat(),
+                }
+
+            session = SimpleNamespace(
+                account="DU123456",
+                positions=AsyncMock(return_value=[]),
+                bot_orders=AsyncMock(return_value=[]),
+                cancel_bot_orders=AsyncMock(),
+                place_order=AsyncMock(return_value="Filled"),
+            )
+            manager = _ready_manager(AsyncMock(side_effect=fetch_quote))
+            manager._session = session
+            manager._owner_id = "user-1"
+            manager._order_ref = "GF-BOT-diponlytest001"
+            manager._settings = BotConfiguration(
+                symbol="AAPL",
+                strategy="grid",
+                budget=Decimal("400.00"),
+                grid_mode="manual",
+                grid_levels=5,
+                lower_price=Decimal("90.00"),
+                upper_price=Decimal("110.00"),
+                above_spot_mode="dip_only",
+            )
+
+            await manager.evaluate_once()
+            snap1 = await manager.snapshot()
+            self.assertEqual(snap1["metrics"]["grid_buys"], 0)
+            self.assertEqual(snap1["grid_rungs"][2]["status"], "above_spot")
+
+            manager._quote_cache._loaded_at.clear()
+            await manager.evaluate_once()
+            snap2 = await manager.snapshot()
+            self.assertEqual(snap2["metrics"]["grid_buys"], 0)
+            self.assertEqual(snap2["grid_rungs"][2]["status"], "waiting_buy")
+            self.assertEqual(snap2["grid_rungs"][3]["status"], "above_spot")
+
+            manager._quote_cache._loaded_at.clear()
+            await manager.evaluate_once()
+            snap3 = await manager.snapshot()
+            self.assertEqual(snap3["metrics"]["grid_buys"], 1)
+            self.assertEqual(snap3["grid_rungs"][2]["status"], "holding")
+
+        asyncio.run(run())
+
+    def test_seed_once_buys_above_spot_rungs_in_single_order_and_uses_avg_fill_price(self) -> None:
+        async def run() -> None:
+            now = datetime.now(timezone.utc)
+            # Grid [90, 95, 100, 105, 110]. Initial spot 98 -> rungs #2 (100) and #3 (105) are above spot.
+            # Seed order places 1 combined BUY at limit 98.00, actual IBKR avgFillPrice = 97.50.
+            # Next tick price 105.00 sells rung #2 at limit 105.00, actual IBKR avgFillPrice = 105.50.
+            prices = iter([98.00, 105.00])
+            held_qty = Decimal("0")
+            session_obj = SimpleNamespace(
+                account="DU123456",
+                last_fill_price=None,
+                positions=None,
+                bot_orders=AsyncMock(return_value=[]),
+                cancel_bot_orders=AsyncMock(),
+                place_order=None,
+            )
+
+            async def fetch_quote(symbol: str) -> dict[str, object]:
+                return {
+                    "symbol": symbol,
+                    "current_price": next(prices),
+                    "observed_at": (now + timedelta(seconds=1)).isoformat(),
+                    "retrieved_at": now.isoformat(),
+                }
+
+            async def positions() -> list[dict[str, object]]:
+                if held_qty <= 0:
+                    return []
+                return [
+                    {
+                        "symbol": "MSFT",
+                        "quantity": held_qty,
+                        "sec_type": "STK",
+                        "account": "DU123456",
+                    }
+                ]
+
+            async def place_order(
+                side: str,
+                _symbol: str,
+                qty: Decimal,
+                _limit_price: Decimal,
+                _order_ref: str,
+            ) -> str:
+                nonlocal held_qty
+                if side == "BUY":
+                    held_qty += qty
+                    session_obj.last_fill_price = Decimal("97.50")
+                else:
+                    held_qty -= qty
+                    session_obj.last_fill_price = Decimal("105.50")
+                return "Filled"
+
+            session_obj.positions = AsyncMock(side_effect=positions)
+            session_obj.place_order = AsyncMock(side_effect=place_order)
+
+            manager = _ready_manager(AsyncMock(side_effect=fetch_quote))
+            manager._session = session_obj
+            manager._owner_id = "user-1"
+            manager._order_ref = "GF-BOT-seedtest000001"
+            manager._settings = BotConfiguration(
+                symbol="MSFT",
+                strategy="grid",
+                budget=Decimal("400.00"),
+                grid_mode="manual",
+                grid_levels=5,
+                lower_price=Decimal("90.00"),
+                upper_price=Decimal("110.00"),
+                above_spot_mode="seed_once",
+            )
+
+            await manager.evaluate_once()
+            after_seed = await manager.snapshot()
+            self.assertEqual(session_obj.place_order.await_count, 1)
+            self.assertEqual(after_seed["metrics"]["grid_buys"], 1)
+            self.assertEqual(after_seed["grid_rungs"][2]["status"], "holding")
+            self.assertEqual(after_seed["grid_rungs"][3]["status"], "holding")
+            self.assertEqual(after_seed["grid_rungs"][2]["entry_price"], "97.50")
+            self.assertEqual(after_seed["grid_rungs"][3]["entry_price"], "97.50")
+
+            sold_slice = Decimal(after_seed["grid_rungs"][2]["filled_quantity"])
+            expected_pnl = ((Decimal("105.50") - Decimal("97.50")) * sold_slice).quantize(
+                Decimal("0.01")
+            )
+
+            manager._quote_cache._loaded_at.clear()
+            await manager.evaluate_once()
+            after_sell = await manager.snapshot()
+            self.assertEqual(session_obj.place_order.await_count, 2)
+            self.assertEqual(after_sell["metrics"]["grid_sells"], 1)
+            self.assertEqual(Decimal(after_sell["realized_pnl"]), expected_pnl)
 
         asyncio.run(run())

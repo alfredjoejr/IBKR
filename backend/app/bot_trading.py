@@ -8,10 +8,11 @@ import os
 import re
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, time as dt_time, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
 from typing import Any, Awaitable, Callable, Literal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -34,6 +35,17 @@ MAX_ORDERS_TO_CANCEL = 20
 PERSISTENCE_PAUSE_REASON = (
     "User-scoped bot state persistence is unavailable; trading is paused."
 )
+US_EASTERN = ZoneInfo("America/New_York")
+
+
+def is_us_regular_trading_hours(now: datetime | None = None) -> bool:
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None or current.utcoffset() is None:
+        current = current.replace(tzinfo=timezone.utc)
+    eastern = current.astimezone(US_EASTERN)
+    if eastern.weekday() >= 5:
+        return False
+    return dt_time(9, 30) <= eastern.time() < dt_time(16, 0)
 
 
 def _normalize_bot_symbol(raw: str) -> str:
@@ -56,7 +68,7 @@ class BotConfiguration(BaseModel):
 
     symbol: str = Field(default=BOT_SYMBOL)
     strategy: Literal["trend", "grid"] = "trend"
-    budget: Decimal = Field(default=Decimal("25"), ge=Decimal("5"), le=Decimal("500"))
+    budget: Decimal = Field(default=Decimal("25"), ge=Decimal("5"), le=Decimal("5000"))
     poll_interval_seconds: int = Field(default=30, ge=10, le=120)
     cache_ttl_seconds: int = Field(default=10, ge=2, le=30)
     trend_window: int = Field(default=5, ge=5, le=20)
@@ -66,6 +78,7 @@ class BotConfiguration(BaseModel):
     upper_price: Decimal | None = Field(default=None, gt=Decimal("0"))
     stop_loss_price: Decimal | None = Field(default=None, gt=Decimal("0"))
     stop_loss_flatten: bool = True
+    above_spot_mode: Literal["dip_only", "seed_once"] = "dip_only"
 
     @field_validator("symbol")
     @classmethod
@@ -86,6 +99,8 @@ class BotConfiguration(BaseModel):
 
     @model_validator(mode="after")
     def validate_grid_bounds(self) -> BotConfiguration:
+        if self.strategy == "trend" and self.budget > Decimal("100"):
+            raise ValueError("Trend strategy budget must be at most $100.")
         if self.strategy == "grid" and self.grid_mode == "manual":
             if self.lower_price is None or self.upper_price is None:
                 raise ValueError("Manual grid mode requires both lower and upper prices.")
@@ -461,6 +476,7 @@ class IBKRExecutionSession:
         self.client_id = client_id
         self.ib: Any | None = None
         self.account: str | None = None
+        self.last_fill_price: Decimal | None = None
 
     async def connect(self) -> None:
         if os.getenv("IBKR_MODE", "paper").strip().lower() != "paper":
@@ -594,6 +610,7 @@ class IBKRExecutionSession:
         order_ref: str,
     ) -> str:
         ib = self._require_ib()
+        self.last_fill_price = None
         if side not in {"BUY", "SELL"}:
             raise BotSafetyError("Order side must be BUY or SELL.")
         normalized_symbol = _normalize_bot_symbol(symbol)
@@ -624,19 +641,34 @@ class IBKRExecutionSession:
                 "IBKR did not confirm whether the bot order was accepted; trading is halted."
             ) from exc
         try:
-            return await self._wait_for_terminal(
+            status = await self._wait_for_terminal(
                 trade,
                 timeout=ORDER_FILL_TIMEOUT_SECONDS,
             )
+            if status == "Filled":
+                self._record_avg_fill_price(trade)
+            return status
         except BotSafetyError:
             if not self._is_bot_order(trade):
                 raise
             status = await self._cancel_trade(trade)
             if status == "Filled":
+                self._record_avg_fill_price(trade)
                 return status
             raise BrokerError(
                 "Order fill timed out; cancellation was confirmed and no retry was made."
             )
+
+    def _record_avg_fill_price(self, trade: Any) -> None:
+        raw_avg = getattr(getattr(trade, "orderStatus", None), "avgFillPrice", None)
+        if raw_avg is None:
+            return
+        try:
+            avg_fill = Decimal(str(raw_avg))
+        except (InvalidOperation, ValueError, TypeError):
+            return
+        if avg_fill.is_finite() and avg_fill > 0:
+            self.last_fill_price = avg_fill.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
     async def place_buy(
         self,
@@ -675,6 +707,7 @@ class PaperBotManager:
         *,
         quote_fetcher: Callable[[str], Awaitable[dict[str, Any]]] = _default_quote_fetcher,
         grid_preview_fetcher: Callable[[str, int], Awaitable[dict[str, Any]]] = preview_auto_grid,
+        rth_checker: Callable[[], bool] = is_us_regular_trading_hours,
         state_store: SupabaseBotStateStore | None = None,
     ) -> None:
         self._lock = asyncio.Lock()
@@ -682,6 +715,7 @@ class PaperBotManager:
         self._evaluation_lock = asyncio.Lock()
         self._quote_fetcher = quote_fetcher
         self._grid_preview_fetcher = grid_preview_fetcher
+        self._rth_checker = rth_checker
         self._quote_cache = QuoteCache(quote_fetcher)
         self._state_store = state_store or SupabaseBotStateStore()
         self._state: dict[str, Any] = self._initial_state()
@@ -698,6 +732,8 @@ class PaperBotManager:
         self._order_ref = ""
         self._pause_reason: str | None = None
         self._unknown_stop = False
+        self._grid_seeded = False
+        self._rth_waiting = False
         self._last_persisted_at = 0.0
 
     @staticmethod
@@ -716,6 +752,8 @@ class PaperBotManager:
             "upper_price": None,
             "stop_loss_price": None,
             "stop_loss_flatten": True,
+            "above_spot_mode": "dip_only",
+            "market_hours_open": None,
             "last_price": None,
             "realized_pnl": "0.00",
             "bot_held_quantity": "0",
@@ -850,16 +888,25 @@ class PaperBotManager:
         lower_price: Decimal,
         upper_price: Decimal,
         grid_levels: int,
+        *,
+        spot_price: Decimal | None = None,
+        above_spot_mode: Literal["dip_only", "seed_once"] = "dip_only",
     ) -> list[dict[str, Any]]:
         levels = build_grid_levels(lower_price, upper_price, grid_levels)
         rungs: list[dict[str, Any]] = []
         for idx, level in enumerate(levels):
             is_top = idx == len(levels) - 1
+            if is_top:
+                status = "sell_only"
+            elif spot_price is not None and above_spot_mode == "dip_only" and level > spot_price:
+                status = "above_spot"
+            else:
+                status = "waiting_buy"
             rungs.append(
                 {
                     "index": idx,
                     "price": str(level),
-                    "status": "sell_only" if is_top else "waiting_buy",
+                    "status": status,
                     "filled_quantity": "0",
                     "entry_price": None,
                     "target_sell_price": None if is_top else str(levels[idx + 1]),
@@ -898,6 +945,7 @@ class PaperBotManager:
                     "upper_price": raw.get("upper_price"),
                     "stop_loss_price": raw.get("stop_loss_price"),
                     "stop_loss_flatten": raw.get("stop_loss_flatten", True),
+                    "above_spot_mode": raw.get("above_spot_mode", "dip_only"),
                 }
             )
         except (TypeError, ValueError):
@@ -918,6 +966,7 @@ class PaperBotManager:
                     str(config.stop_loss_price) if config.stop_loss_price is not None else None
                 ),
                 "stop_loss_flatten": config.stop_loss_flatten,
+                "above_spot_mode": config.above_spot_mode,
                 "quote_provider": "Finnhub",
                 "persistence_status": "loaded",
             }
@@ -947,7 +996,7 @@ class PaperBotManager:
                 if not isinstance(item, dict):
                     continue
                 rung_status = item.get("status")
-                if rung_status not in {"waiting_buy", "holding", "sell_only"}:
+                if rung_status not in {"waiting_buy", "above_spot", "holding", "sell_only"}:
                     continue
                 try:
                     rung_idx = int(item.get("index", len(sanitized_rungs)))
@@ -1050,6 +1099,7 @@ class PaperBotManager:
         resolved_lower: Decimal | None = settings.lower_price
         resolved_upper: Decimal | None = settings.upper_price
         resolved_stop: Decimal | None = settings.stop_loss_price
+        resolved_spot: Decimal | None = None
         grid_rungs: list[dict[str, Any]] = []
         resolved_grid_levels = settings.grid_levels
         if settings.strategy == "grid":
@@ -1064,6 +1114,9 @@ class PaperBotManager:
                 )
                 resolved_lower = Decimal(str(preview["lower_price"]))
                 resolved_upper = Decimal(str(preview["upper_price"]))
+                raw_spot = preview.get("current_price")
+                if raw_spot is not None:
+                    resolved_spot = Decimal(str(raw_spot))
                 if resolved_stop is None or resolved_stop >= resolved_lower:
                     resolved_stop = Decimal(str(preview["stop_loss_price"]))
             elif resolved_stop is None:
@@ -1080,6 +1133,8 @@ class PaperBotManager:
                 resolved_lower,
                 resolved_upper,
                 settings.grid_levels,
+                spot_price=resolved_spot,
+                above_spot_mode=settings.above_spot_mode,
             )
             resolved_grid_levels = len(grid_rungs)
 
@@ -1115,6 +1170,7 @@ class PaperBotManager:
                     "upper_price": str(resolved_upper) if resolved_upper is not None else None,
                     "stop_loss_price": str(resolved_stop) if resolved_stop is not None else None,
                     "stop_loss_flatten": effective_settings.stop_loss_flatten,
+                    "above_spot_mode": effective_settings.above_spot_mode,
                     "grid_rungs": grid_rungs,
                     "started_at": datetime.now(timezone.utc).isoformat(),
                     "persistence_status": "saved",
@@ -1152,6 +1208,8 @@ class PaperBotManager:
             self._state = next_state
             self._activity = deque([started_activity], maxlen=MAX_ACTIVITY_ITEMS)
             self._unknown_stop = False
+            self._grid_seeded = False
+            self._rth_waiting = False
             self._last_persisted_at = time.monotonic()
             self._task = asyncio.create_task(self._run())
             snapshot = copy.deepcopy(self._state) | {"activity": list(self._activity)}
@@ -1445,9 +1503,9 @@ class PaperBotManager:
         symbol: str,
         quantity: Decimal,
         limit_price: Decimal,
-    ) -> str:
+    ) -> tuple[str, Decimal]:
         try:
-            return await session.place_order(
+            status = await session.place_order(
                 side,
                 symbol,
                 quantity,
@@ -1460,6 +1518,10 @@ class PaperBotManager:
             raise BotSafetyError(
                 "IBKR did not confirm the bot order outcome; trading is halted."
             ) from exc
+        raw_fill = getattr(session, "last_fill_price", None)
+        if isinstance(raw_fill, Decimal) and raw_fill.is_finite() and raw_fill > 0:
+            return status, raw_fill
+        return status, limit_price
 
     async def _evaluate_grid_once(
         self,
@@ -1478,11 +1540,21 @@ class PaperBotManager:
                     self._settings.lower_price,
                     self._settings.upper_price,
                     self._settings.grid_levels,
+                    spot_price=price,
+                    above_spot_mode=self._settings.above_spot_mode,
                 )
                 self._state["lower_price"] = str(self._settings.lower_price)
                 self._state["upper_price"] = str(self._settings.upper_price)
                 if self._settings.stop_loss_price is not None:
                     self._state["stop_loss_price"] = str(self._settings.stop_loss_price)
+
+            if self._settings.above_spot_mode == "dip_only":
+                for target in self._state.get("grid_rungs", []):
+                    if (
+                        target.get("status") == "above_spot"
+                        and price > Decimal(str(target["price"]))
+                    ):
+                        target["status"] = "waiting_buy"
 
             bot_held = Decimal(str(self._state.get("bot_held_quantity", "0")))
             stop_loss_raw = self._state.get("stop_loss_price")
@@ -1510,13 +1582,13 @@ class PaperBotManager:
                         self._state["last_error"] = PERSISTENCE_PAUSE_REASON
                     await self._publish()
                     return
-                result = await self._submit_grid_order(
+                result, fill_price = await self._submit_grid_order(
                     session, "SELL", symbol, flatten_qty, flatten_limit
                 )
                 if result == "Filled":
                     async with self._lock:
-                        self._apply_flatten_fill_locked(flatten_limit, flatten_qty)
-                    flattened_msg = f" Flattened {flatten_qty} {symbol} ({result})."
+                        self._apply_flatten_fill_locked(fill_price, flatten_qty)
+                    flattened_msg = f" Flattened {flatten_qty} {symbol} ({result} @ ${fill_price})."
                 else:
                     flattened_msg = f" Stop-loss sell ended with {result}."
 
@@ -1539,6 +1611,86 @@ class PaperBotManager:
                 self._state["state"] = "running"
             await self._publish()
             return
+
+        # Seed above-spot rungs in a single combined buy order when configured
+        if self._settings.above_spot_mode == "seed_once" and not self._grid_seeded:
+            above_rungs = (
+                [
+                    rung
+                    for rung in rungs
+                    if rung.get("status") == "waiting_buy"
+                    and Decimal(str(rung["price"])) > price
+                ]
+                if bot_held == 0
+                else []
+            )
+            if above_rungs:
+                k = len(above_rungs)
+                buy_rung_count = max(1, len(rungs) - 1)
+                per_level_budget = (self._settings.budget / Decimal(buy_rung_count)).quantize(
+                    Decimal("0.01"), rounding=ROUND_DOWN
+                )
+                combined_budget = min(self._settings.budget, per_level_budget * Decimal(k))
+                limit_price = price.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+                total_qty = (
+                    (combined_budget / limit_price).quantize(
+                        Decimal("0.000001"), rounding=ROUND_DOWN
+                    )
+                    if limit_price > 0 and combined_budget > 0
+                    else Decimal("0")
+                )
+                if total_qty > 0 and total_qty * limit_price <= self._settings.budget:
+                    async with self._lock:
+                        self._increment_metric_locked("order_attempts")
+                        self._activity_locked(
+                            f"Seeding {k} above-spot rungs ({total_qty} {symbol}) @ ${limit_price}."
+                        )
+                    if not await self._publish(persist=True):
+                        async with self._lock:
+                            self._pause_reason = PERSISTENCE_PAUSE_REASON
+                            self._state["state"] = "paused"
+                            self._state["last_error"] = PERSISTENCE_PAUSE_REASON
+                        await self._publish()
+                        return
+                    result, fill_price = await self._submit_grid_order(
+                        session, "BUY", symbol, total_qty, limit_price
+                    )
+                    self._grid_seeded = True
+                    async with self._lock:
+                        if result == "Filled":
+                            self._increment_metric_locked("grid_buys")
+                            above_indices = [r["index"] for r in above_rungs]
+                            base_qty = (total_qty / Decimal(k)).quantize(
+                                Decimal("0.000001"), rounding=ROUND_DOWN
+                            )
+                            assigned = Decimal("0")
+                            allocations: dict[int, Decimal] = {}
+                            for pos, rung_idx in enumerate(above_indices):
+                                slice_qty = total_qty - assigned if pos == k - 1 else base_qty
+                                assigned += slice_qty
+                                if slice_qty > 0:
+                                    allocations[rung_idx] = slice_qty
+                            for target in self._state["grid_rungs"]:
+                                slice_qty = allocations.get(target.get("index"))
+                                if slice_qty:
+                                    target["status"] = "holding"
+                                    target["filled_quantity"] = str(slice_qty)
+                                    target["entry_price"] = str(fill_price)
+                            self._recompute_bot_held_locked()
+                            self._state["state"] = "running"
+                            self._state["last_error"] = None
+                            self._activity_locked(
+                                f"Seeded {k} above-spot rungs ({total_qty} {symbol}) in 1 order @ ${fill_price}."
+                            )
+                        else:
+                            self._state["state"] = "running"
+                            self._activity_locked(
+                                f"Above-spot seed order ended with {result}."
+                            )
+                    self._log("grid_seed_terminal", status=result, rungs=k)
+                    await self._publish(persist=True)
+                    return
+            self._grid_seeded = True
 
         # 1. Check sell targets first (lowest index holding rung whose target is hit)
         sell_candidate = next(
@@ -1568,7 +1720,7 @@ class PaperBotManager:
                         self._state["last_error"] = PERSISTENCE_PAUSE_REASON
                     await self._publish()
                     return
-                result = await self._submit_grid_order(
+                result, fill_price = await self._submit_grid_order(
                     session, "SELL", symbol, sell_qty, limit_price
                 )
                 async with self._lock:
@@ -1576,8 +1728,8 @@ class PaperBotManager:
                         self._increment_metric_locked("grid_sells")
                         for target in self._state["grid_rungs"]:
                             if target.get("index") == sell_candidate["index"]:
-                                entry = Decimal(str(target.get("entry_price") or limit_price))
-                                self._add_realized_pnl_locked((limit_price - entry) * sell_qty)
+                                entry = Decimal(str(target.get("entry_price") or fill_price))
+                                self._add_realized_pnl_locked((fill_price - entry) * sell_qty)
                                 target["status"] = "waiting_buy"
                                 target["filled_quantity"] = "0"
                                 target["entry_price"] = None
@@ -1586,7 +1738,7 @@ class PaperBotManager:
                         self._state["state"] = "running"
                         self._state["last_error"] = None
                         self._activity_locked(
-                            f"Grid sell #{sell_candidate['index']} filled {sell_qty} {symbol} @ ${limit_price}."
+                            f"Grid sell #{sell_candidate['index']} filled {sell_qty} {symbol} @ ${fill_price}."
                         )
                     else:
                         self._state["state"] = "running"
@@ -1649,7 +1801,7 @@ class PaperBotManager:
                         self._state["last_error"] = PERSISTENCE_PAUSE_REASON
                     await self._publish()
                     return
-                result = await self._submit_grid_order(
+                result, fill_price = await self._submit_grid_order(
                     session, "BUY", symbol, buy_qty, limit_price
                 )
                 async with self._lock:
@@ -1659,13 +1811,13 @@ class PaperBotManager:
                             if target.get("index") == buy_candidate["index"]:
                                 target["status"] = "holding"
                                 target["filled_quantity"] = str(buy_qty)
-                                target["entry_price"] = str(limit_price)
+                                target["entry_price"] = str(fill_price)
                                 break
                         self._recompute_bot_held_locked()
                         self._state["state"] = "running"
                         self._state["last_error"] = None
                         self._activity_locked(
-                            f"Grid buy #{buy_candidate['index']} filled {buy_qty} {symbol} @ ${limit_price}."
+                            f"Grid buy #{buy_candidate['index']} filled {buy_qty} {symbol} @ ${fill_price}."
                         )
                     else:
                         self._state["state"] = "running"
@@ -1766,6 +1918,22 @@ class PaperBotManager:
                         self._state["last_error"] = self._pause_reason
                     await self._publish()
                     return
+
+                market_open = self._rth_checker()
+                async with self._lock:
+                    self._state["market_hours_open"] = market_open
+                if not market_open:
+                    async with self._lock:
+                        self._state["state"] = "running"
+                        self._state["last_error"] = None
+                        if not self._rth_waiting:
+                            self._rth_waiting = True
+                            self._activity_locked(
+                                "US regular trading hours closed (09:30–16:00 ET); waiting to trade."
+                            )
+                    await self._publish()
+                    return
+                self._rth_waiting = False
 
                 if self._settings.strategy == "grid":
                     await self._evaluate_grid_once(session, symbol, price, ibkr_qty)

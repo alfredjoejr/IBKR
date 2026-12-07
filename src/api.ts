@@ -36,7 +36,7 @@ export type DashboardData = {
 export type GridRung = {
   index: number
   price: string
-  status: 'waiting_buy' | 'holding' | 'sell_only'
+  status: 'waiting_buy' | 'above_spot' | 'holding' | 'sell_only'
   filled_quantity: string
   entry_price: string | null
   target_sell_price: string | null
@@ -68,6 +68,7 @@ export type PaperBotSettings = {
   upper_price?: number
   stop_loss_price?: number
   stop_loss_flatten: boolean
+  above_spot_mode: 'dip_only' | 'seed_once'
 }
 
 export type PaperBotStatus = {
@@ -92,6 +93,8 @@ export type PaperBotStatus = {
   upper_price: string | null
   stop_loss_price: string | null
   stop_loss_flatten: boolean
+  above_spot_mode: 'dip_only' | 'seed_once'
+  market_hours_open: boolean | null
   last_price: string | null
   realized_pnl: string
   bot_held_quantity: string
