@@ -92,6 +92,23 @@ class OptionsApproveRequest(BaseModel):
         return _validate_cent_decimal(value, "Options limit price")
 
 
+class OptionsCloseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    limit_price: Decimal | None = Field(
+        default=None,
+        ge=Decimal("0.01"),
+        le=Decimal("500.00"),
+    )
+
+    @field_validator("limit_price")
+    @classmethod
+    def limit_price_cent_precision(cls, value: Decimal | None) -> Decimal | None:
+        if value is None:
+            return None
+        return _validate_cent_decimal(value, "Options close limit price")
+
+
 class GeminiOptionsDecision(BaseModel):
     action: Literal["propose_trade", "no_trade"]
     candidate_id: str | None = None
@@ -157,7 +174,7 @@ def _select_best_spread(
         anchor_target = spot_price * Decimal("1.035")
         is_right_wing = True
 
-    best: tuple[tuple[Decimal, Decimal], dict[str, Any], dict[str, Any], Decimal, Decimal] | None = None
+    best: tuple[tuple[Decimal, Decimal, Decimal], dict[str, Any], dict[str, Any], Decimal, Decimal] | None = None
     for a in anchors:
         wings = (
             [w for w in contracts if Decimal("0") < w["strike"] - a["strike"] <= max_width]
@@ -169,6 +186,16 @@ def _select_best_spread(
             net = _round_cent(a["mid"] - w["mid"])
             if not (Decimal("0.10") <= net < width):
                 continue
+            if structure == "debit":
+                nat = _round_cent(a["ask"] - w["bid"])
+                if nat >= width:
+                    continue
+                drag_ratio = max(Decimal("0"), (nat - net) / net)
+            else:
+                nat = _round_cent(a["bid"] - w["ask"])
+                if nat < Decimal("0.05"):
+                    continue
+                drag_ratio = max(Decimal("0"), (net - nat) / net)
             max_loss_per_ct = (
                 net * Decimal("100")
                 if structure == "debit"
@@ -176,7 +203,12 @@ def _select_best_spread(
             )
             if max_loss_per_ct <= 0 or max_loss_per_ct > max_loss_usd:
                 continue
-            score = (abs(width - target_width), abs(a["strike"] - anchor_target))
+            tier = 0 if drag_ratio <= Decimal("0.12") else 1
+            score = (
+                Decimal(tier),
+                _round_cent(drag_ratio * Decimal("15")) + abs(width - target_width),
+                abs(a["strike"] - anchor_target),
+            )
             if best is None or score < best[0]:
                 best = (score, a, w, width, net)
 
@@ -327,6 +359,10 @@ def _finalize_candidate(
         else str(_round_cent(max_profit_per_contract * contracts))
     )
     natural_price = _compute_natural_open_price(legs, structure)
+    spread_drag_pct = round(
+        float(abs(natural_price - limit_clean) / limit_clean * Decimal("100")),
+        1,
+    )
     return {
         "candidate_id": candidate_id,
         "strategy": strategy,
@@ -338,6 +374,7 @@ def _finalize_candidate(
         "limit_price": str(limit_clean),
         "mid_price": str(limit_clean),
         "natural_price": str(natural_price),
+        "spread_drag_pct": spread_drag_pct,
         "contracts": contracts,
         "max_loss_usd": str(total_max_loss),
         "max_profit_usd": max_profit_str,
@@ -571,7 +608,7 @@ def _extract_liquid_contracts(
         mid = (bid + ask) / Decimal("2")
         if mid < Decimal("0.10"):
             continue
-        if (ask - bid) / mid > Decimal("0.25"):
+        if (ask - bid) / mid > Decimal("0.18"):
             continue
         oi_raw = _finite_dec(row.get("openInterest") if hasattr(row, "get") else None) or Decimal("0")
         vol_raw = _finite_dec(row.get("volume") if hasattr(row, "get") else None) or Decimal("0")
@@ -673,11 +710,11 @@ def _yahoo_options_context(symbol: str) -> dict[str, Any]:
     }
 
 
-def _yahoo_chain_marks(symbol: str, expiration: str) -> dict[str, Decimal]:
+def _yahoo_chain_marks(symbol: str, expiration: str) -> dict[str, Any]:
     import yfinance as yf
 
     chain = yf.Ticker(symbol).option_chain(expiration)
-    marks: dict[str, Decimal] = {}
+    marks: dict[str, dict[str, Decimal]] = {}
     for right, frame in (("C", getattr(chain, "calls", None)), ("P", getattr(chain, "puts", None))):
         if frame is None or getattr(frame, "empty", True):
             continue
@@ -690,10 +727,87 @@ def _yahoo_chain_marks(symbol: str, expiration: str) -> dict[str, Decimal]:
                 continue
             key = f"{right}:{_round_cent(strike)}"
             if bid is not None and ask is not None and bid > 0 and ask >= bid:
-                marks[key] = _round_cent((bid + ask) / Decimal("2"))
+                marks[key] = {
+                    "bid": _round_cent(bid),
+                    "ask": _round_cent(ask),
+                    "mid": _round_cent((bid + ask) / Decimal("2")),
+                }
             elif last is not None and last > 0:
-                marks[key] = _round_cent(last)
+                last_clean = _round_cent(last)
+                marks[key] = {
+                    "bid": last_clean,
+                    "ask": last_clean,
+                    "mid": last_clean,
+                }
     return marks
+
+
+def _unpack_chain_quote(entry: Any) -> dict[str, Decimal] | None:
+    if isinstance(entry, Decimal):
+        return {"bid": entry, "ask": entry, "mid": entry}
+    if isinstance(entry, dict) and "mid" in entry:
+        mid = _finite_dec(entry["mid"])
+        if mid is None:
+            return None
+        bid = _finite_dec(entry.get("bid")) or mid
+        ask = _finite_dec(entry.get("ask")) or mid
+        return {"bid": bid, "ask": ask, "mid": mid}
+    return None
+
+
+def _compute_natural_close_price(
+    legs: list[dict[str, Any]],
+    structure: Literal["debit", "credit"],
+    chain_quotes: dict[str, Any] | None = None,
+) -> Decimal | None:
+    """Compute natural closing price from live/stored leg bid/ask quotes."""
+    if not legs:
+        return None
+    resolved: list[tuple[dict[str, Any], Decimal, Decimal]] = []
+    for leg in legs:
+        q_bid: Decimal | None = None
+        q_ask: Decimal | None = None
+        if chain_quotes:
+            key = f"{leg['right']}:{_round_cent(Decimal(str(leg['strike'])))}"
+            unpacked = _unpack_chain_quote(chain_quotes.get(key))
+            if unpacked is not None:
+                q_bid = unpacked["bid"]
+                q_ask = unpacked["ask"]
+        if q_bid is None or q_ask is None:
+            q_bid = _finite_dec(leg.get("bid"))
+            q_ask = _finite_dec(leg.get("ask"))
+        if q_bid is None or q_ask is None:
+            return None
+        resolved.append((leg, q_bid, q_ask))
+
+    if structure == "debit":
+        raw = sum(
+            (q_bid if leg["side"] == "BUY" else -q_ask) for leg, q_bid, q_ask in resolved
+        )
+    else:
+        raw = sum(
+            (q_ask if leg["side"] == "SELL" else -q_bid) for leg, q_bid, q_ask in resolved
+        )
+    clean = max(Decimal("0.01"), _round_cent(raw))
+    if len(legs) == 2:
+        width = abs(Decimal(str(legs[1]["strike"])) - Decimal(str(legs[0]["strike"])))
+        clean = min(max(Decimal("0.01"), _round_cent(width - Decimal("0.01"))), clean)
+    return clean
+
+
+def _enrich_position_close_estimates(
+    pos: dict[str, Any],
+    chain_quotes: dict[str, Any] | None = None,
+) -> None:
+    nat_close = _compute_natural_close_price(
+        pos.get("legs") or [],
+        pos["structure"],
+        chain_quotes,
+    )
+    if nat_close is not None:
+        pos["natural_close_price"] = str(nat_close)
+    else:
+        pos["natural_close_price"] = str(pos.get("mark_price", pos["entry_price"]))
 
 
 async def collect_options_context(
@@ -795,6 +909,9 @@ def _invoke_gemini_decision(
                 "Keep thesis concise (1-2 sentences, <= 280 chars) and key_risks short (<= 3 bullets). "
                 "Consider IV vs 20d HV (debit spreads in lower IV / directional moves; credit spreads "
                 "when IV is elevated above realized volatility and range-bound), momentum, and earnings risk. "
+                "Weigh spread_drag_pct (execution slippage between mid_price and natural_price): "
+                "favor candidates with tighter spread_drag_pct and strong reward-to-risk, or choose "
+                "action='no_trade' if slippage dominates expected edge. "
                 "Never invent strikes, expirations, or prices."
             ),
         ),
@@ -1345,9 +1462,12 @@ class OptionsBotManager:
         if isinstance(raw.get("active_proposal"), dict):
             state["active_proposal"] = copy.deepcopy(raw["active_proposal"])
         if isinstance(raw.get("open_positions"), list):
-            state["open_positions"] = copy.deepcopy(
+            sanitized_positions = copy.deepcopy(
                 [p for p in raw["open_positions"][:MAX_OPEN_OPTIONS_POSITIONS] if isinstance(p, dict)]
             )
+            for pos in sanitized_positions:
+                _enrich_position_close_estimates(pos)
+            state["open_positions"] = sanitized_positions
         if isinstance(raw.get("closed_positions"), list):
             state["closed_positions"] = copy.deepcopy(
                 [p for p in raw["closed_positions"][:MAX_CLOSED_OPTIONS_POSITIONS] if isinstance(p, dict)]
@@ -1635,6 +1755,7 @@ class OptionsBotManager:
                     "exit_rules": proposal["exit_rules"],
                     "order_ref": order_ref,
                 }
+                _enrich_position_close_estimates(position)
                 self._state["open_positions"].append(position)
                 self._state["active_proposal"] = None
                 self._state["last_error"] = None
@@ -1659,6 +1780,7 @@ class OptionsBotManager:
         position_id: str,
         *,
         reason: str = "Manual close",
+        limit_price: Decimal | None = None,
     ) -> dict[str, Any]:
         await self._ensure_loaded(user)
         if not self._rth_checker():
@@ -1673,22 +1795,46 @@ class OptionsBotManager:
             if target is None:
                 raise BotSafetyError("Options position was not found.")
             target_copy = copy.deepcopy(target)
-        await self._execute_close(user.id, user.access_token, target_copy, reason)
+        await self._execute_close(
+            user.id,
+            user.access_token,
+            target_copy,
+            reason,
+            limit_price_override=limit_price,
+        )
         return await self.snapshot()
 
     @staticmethod
-    def _marketable_close_limit(position: dict[str, Any], mark_price: Decimal) -> Decimal:
-        """Apply a conservative paper-fill buffer around mark price for closing orders."""
+    def _marketable_close_limit(
+        position: dict[str, Any],
+        mark_price: Decimal,
+        natural_close: Decimal | None = None,
+    ) -> Decimal:
+        """Apply a conservative paper-fill buffer around natural/mark price for closing orders."""
         if position["structure"] == "debit":
-            concession = (
-                max(Decimal("0.02"), _round_cent(mark_price * Decimal("0.05")))
-                if mark_price > Decimal("0.05")
-                else Decimal("0.00")
-            )
-            return max(Decimal("0.01"), _round_cent(mark_price - concession))
+            if natural_close is not None:
+                base = natural_close
+                buffer = (
+                    max(Decimal("0.05"), _round_cent(base * Decimal("0.05")))
+                    if base > Decimal("0.10")
+                    else Decimal("0.00")
+                )
+            else:
+                base = mark_price
+                buffer = (
+                    max(Decimal("0.15"), _round_cent(base * Decimal("0.12")))
+                    if base > Decimal("0.20")
+                    else Decimal("0.02")
+                )
+            return max(Decimal("0.01"), _round_cent(base - buffer))
 
-        concession = max(Decimal("0.02"), _round_cent(mark_price * Decimal("0.05")))
-        target = _round_cent(mark_price + concession)
+        if natural_close is not None:
+            base = natural_close
+            buffer = max(Decimal("0.05"), _round_cent(base * Decimal("0.05")))
+        else:
+            base = mark_price
+            buffer = max(Decimal("0.15"), _round_cent(base * Decimal("0.12")))
+        target = _round_cent(base + buffer)
         legs = position.get("legs") or []
         if len(legs) == 2:
             width = abs(Decimal(str(legs[1]["strike"])) - Decimal(str(legs[0]["strike"])))
@@ -1701,9 +1847,58 @@ class OptionsBotManager:
         access_token: str,
         position: dict[str, Any],
         reason: str,
+        *,
+        limit_price_override: Decimal | None = None,
     ) -> bool:
-        mark_price = max(Decimal("0.01"), Decimal(str(position.get("mark_price", position["entry_price"]))))
-        close_limit = self._marketable_close_limit(position, mark_price)
+        if limit_price_override is not None:
+            clean_override = _round_cent(limit_price_override)
+            if clean_override < Decimal("0.01"):
+                raise BotSafetyError("Close limit price must be at least $0.01.")
+            legs = position.get("legs") or []
+            if len(legs) == 2:
+                width = abs(Decimal(str(legs[1]["strike"])) - Decimal(str(legs[0]["strike"])))
+                if clean_override >= width:
+                    raise BotSafetyError(
+                        f"Spread close limit (${clean_override}) must stay strictly below strike width (${_round_cent(width)})."
+                    )
+            close_limit = clean_override
+        else:
+            try:
+                fresh_quotes = await asyncio.to_thread(
+                    self._chain_mark_fetcher,
+                    position["symbol"],
+                    position["expiration"],
+                )
+            except Exception:
+                fresh_quotes = None
+
+            fresh_mid: Decimal | None = None
+            if fresh_quotes:
+                leg_mids: list[Decimal] = []
+                for leg in position.get("legs") or []:
+                    key = f"{leg['right']}:{_round_cent(Decimal(str(leg['strike'])))}"
+                    unpacked = _unpack_chain_quote(fresh_quotes.get(key))
+                    if unpacked is None:
+                        leg_mids = []
+                        break
+                    leg_mids.append(unpacked["mid"])
+                if leg_mids:
+                    if len(leg_mids) == 1:
+                        fresh_mid = leg_mids[0]
+                    else:
+                        fresh_mid = max(Decimal("0.01"), _round_cent(leg_mids[0] - leg_mids[1]))
+
+            mark_price = fresh_mid or max(
+                Decimal("0.01"),
+                Decimal(str(position.get("mark_price", position["entry_price"]))),
+            )
+            nat_close = _compute_natural_close_price(
+                position.get("legs") or [],
+                position["structure"],
+                fresh_quotes,
+            )
+            close_limit = self._marketable_close_limit(position, mark_price, nat_close)
+
         order_ref = f"{OPT_ORDER_REF_PREFIX}{uuid4().hex[:20]}"
         session = self._session_factory()
         try:
@@ -1807,7 +2002,7 @@ class OptionsBotManager:
             return
         self._rth_waiting = False
 
-        marks_cache: dict[tuple[str, str], dict[str, Decimal]] = {}
+        marks_cache: dict[tuple[str, str], dict[str, Any]] = {}
         to_close: list[tuple[dict[str, Any], str]] = []
 
         for pos in open_positions:
@@ -1824,11 +2019,14 @@ class OptionsBotManager:
             missing_mark = False
             for leg in pos["legs"]:
                 key = f"{leg['right']}:{_round_cent(Decimal(str(leg['strike'])))}"
-                mid = marks.get(key)
-                if mid is None:
+                unpacked = _unpack_chain_quote(marks.get(key))
+                if unpacked is None:
                     missing_mark = True
                     break
-                leg_mids.append(mid)
+                leg["bid"] = str(unpacked["bid"])
+                leg["ask"] = str(unpacked["ask"])
+                leg["mid"] = str(unpacked["mid"])
+                leg_mids.append(unpacked["mid"])
 
             entry = Decimal(str(pos["entry_price"]))
             contracts = Decimal(str(pos["contracts"]))
@@ -1865,6 +2063,7 @@ class OptionsBotManager:
                     )
                 pos["unrealized_pnl_usd"] = str(_round_cent(unrealized))
                 pos["pnl_pct"] = round(pnl_pct, 1)
+                _enrich_position_close_estimates(pos, marks)
 
                 if dte <= min_dte:
                     to_close.append((pos, f"DTE floor ({dte}d <= {min_dte}d)"))

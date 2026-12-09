@@ -467,6 +467,7 @@ export type OptionsCandidate = {
   limit_price: string
   mid_price?: string
   natural_price?: string
+  spread_drag_pct?: number
   contracts: number
   max_loss_usd: string
   max_profit_usd: string
@@ -519,6 +520,7 @@ export type OptionsPosition = {
   contracts: number
   entry_price: string
   mark_price: string
+  natural_close_price?: string
   max_loss_usd: string
   max_profit_usd: string
   unrealized_pnl_usd: string
@@ -600,9 +602,12 @@ export function stopOptionsMonitor() {
   return request<OptionsBotStatus>('/api/options-bot/monitor/stop', { method: 'POST' })
 }
 
-export function closeOptionsPosition(positionId: string) {
+export function closeOptionsPosition(positionId: string, limitPrice?: number) {
   return request<OptionsBotStatus>(
     `/api/options-bot/positions/${encodeURIComponent(positionId)}/close`,
-    { method: 'POST' },
+    {
+      method: 'POST',
+      body: JSON.stringify(limitPrice !== undefined ? { limit_price: limitPrice } : {}),
+    },
   )
 }

@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from google.genai.errors import APIError
@@ -30,6 +30,7 @@ from .bot_trading import (
 from .options_bot import (
     OptionsAnalyzeRequest,
     OptionsApproveRequest,
+    OptionsCloseRequest,
     options_bot_manager,
 )
 from .providers import BrokerError, IBKRPaperBroker, fetch_finnhub_quote
@@ -418,10 +419,15 @@ async def options_bot_monitor_stop(
 @app.post("/api/options-bot/positions/{position_id}/close")
 async def options_bot_close_position(
     position_id: str,
+    payload: OptionsCloseRequest | None = Body(default=None),
     user: AuthenticatedUser = Depends(require_authenticated_user),
 ) -> dict[str, Any]:
     return await _run_options_bot_action(
-        options_bot_manager.close_position(user, position_id)
+        options_bot_manager.close_position(
+            user,
+            position_id,
+            limit_price=payload.limit_price if payload else None,
+        )
     )
 
 

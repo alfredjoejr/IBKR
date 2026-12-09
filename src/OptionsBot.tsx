@@ -132,6 +132,8 @@ function OptionsBot() {
   const [watchlistChips, setWatchlistChips] = useState<string[]>(['MSFT', 'AAPL', 'NVDA', 'AMD'])
   const [status, setStatus] = useState<OptionsBotStatus | null>(null)
   const [limitDraft, setLimitDraft] = useState<{ proposalId: string; value: string } | null>(null)
+  const [closeLimitDrafts, setCloseLimitDrafts] = useState<Record<string, string>>({})
+  const [closingId, setClosingId] = useState<string | null>(null)
   const [analyzing, setAnalyzing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -239,15 +241,22 @@ function OptionsBot() {
     }
   }
 
-  async function handleClosePosition(positionId: string) {
+  async function handleClosePosition(positionId: string, limitPrice?: number) {
     setBusy(true)
+    setClosingId(positionId)
     setError('')
     try {
-      setStatus(await closeOptionsPosition(positionId))
+      setStatus(await closeOptionsPosition(positionId, limitPrice))
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to close position.')
+      void getOptionsBotStatus()
+        .then(setStatus)
+        .catch(() => {
+          // Keep visible error banner if refresh fails.
+        })
     } finally {
       setBusy(false)
+      setClosingId(null)
     }
   }
 
@@ -573,7 +582,13 @@ function OptionsBot() {
                       : defaultLimit
                   const setCustomLimit = (value: string) =>
                     setLimitDraft({ proposalId: proposal.proposal_id, value })
+                  const midNum = Number(midPrice)
                   const naturalNum = Number(naturalPrice)
+                  const midNatPrice = (Math.round(((midNum + naturalNum) / 2) * 100) / 100).toFixed(2)
+                  const midNatAllowed =
+                    midNatPrice !== naturalPrice &&
+                    midNatPrice !== midPrice &&
+                    previewCandidateEconomics(cand, midNatPrice, budgetCap).valid
                   const width =
                     cand.legs.length === 2
                       ? Math.abs(Number(cand.legs[1].strike) - Number(cand.legs[0].strike))
@@ -602,13 +617,22 @@ function OptionsBot() {
                     <div className="opt-candidate-box">
                       <div className="opt-candidate-header">
                         <strong>{cand.strategy_label}</strong>
-                        <span>
-                          {cand.contracts}x ·{' '}
-                          {cand.structure === 'credit' ? 'Net Credit' : 'Net Debit'} $
-                          {Number.isFinite(parsedLimit) && parsedLimit >= 0.05
-                            ? parsedLimit.toFixed(2)
-                            : cand.limit_price}
-                        </span>
+                        <div className="opt-candidate-meta">
+                          {cand.spread_drag_pct !== undefined && (
+                            <span
+                              className={`opt-drag-pill ${cand.spread_drag_pct > 12 ? 'is-high' : ''}`}
+                            >
+                              Spread drag {cand.spread_drag_pct}%
+                            </span>
+                          )}
+                          <span>
+                            {cand.contracts}x ·{' '}
+                            {cand.structure === 'credit' ? 'Net Credit' : 'Net Debit'} $
+                            {Number.isFinite(parsedLimit) && parsedLimit >= 0.05
+                              ? parsedLimit.toFixed(2)
+                              : cand.limit_price}
+                          </span>
+                        </div>
                       </div>
 
                       <div className="opt-legs">
@@ -649,6 +673,16 @@ function OptionsBot() {
                           >
                             Natural · Fast fill (${naturalPrice})
                           </button>
+                          {midNatAllowed && (
+                            <button
+                              type="button"
+                              className={`opt-preset-btn ${customLimit === midNatPrice ? 'active' : ''}`}
+                              disabled={busy || analyzing}
+                              onClick={() => setCustomLimit(midNatPrice)}
+                            >
+                              Mid-Natural (${midNatPrice})
+                            </button>
+                          )}
                           <button
                             type="button"
                             className={`opt-preset-btn ${customLimit === midPrice ? 'active' : ''}`}
@@ -772,53 +806,141 @@ function OptionsBot() {
               <p className="opt-empty">No open paper options positions yet.</p>
             ) : (
               <div className="opt-pos-list">
-                {openPositions.map((pos) => (
-                  <div key={pos.position_id} className="opt-pos-card">
-                    <div className="opt-pos-top">
-                      <div>
-                        <strong>
-                          {pos.symbol} · {pos.strategy_label}
-                        </strong>
-                        <small>
-                          {pos.contracts}x · Exp {pos.expiration} ({pos.dte} DTE) ·{' '}
-                          {pos.legs.map((l) => `${l.side} ${l.strike}${l.right}`).join(' / ')}
-                        </small>
-                      </div>
-                      <button
-                        type="button"
-                        className="button button-quiet"
-                        disabled={busy}
-                        onClick={() => void handleClosePosition(pos.position_id)}
-                      >
-                        Close position
-                      </button>
-                    </div>
-                    <div className="opt-pos-metrics">
-                      <span>
-                        Entry <strong>${pos.entry_price}</strong>
-                      </span>
-                      <span>
-                        Mark <strong>${pos.mark_price}</strong>
-                      </span>
-                      <span>
-                        Unrealized P&amp;L{' '}
-                        <strong
-                          className={Number(pos.unrealized_pnl_usd) >= 0 ? 'positive' : 'negative'}
+                {openPositions.map((pos) => {
+                  const midExit = pos.mark_price
+                  const natExit = pos.natural_close_price ?? pos.mark_price
+                  const natExitNum = Number(natExit)
+                  const width =
+                    pos.legs.length === 2
+                      ? Math.abs(Number(pos.legs[1].strike) - Number(pos.legs[0].strike))
+                      : null
+                  const rawBufferExit =
+                    pos.structure === 'debit'
+                      ? Math.max(
+                          0.01,
+                          natExitNum -
+                            (natExitNum > 0.1 ? Math.max(0.05, natExitNum * 0.05) : 0),
+                        )
+                      : width !== null
+                        ? Math.min(
+                            Math.max(0.01, width - 0.01),
+                            natExitNum + Math.max(0.05, natExitNum * 0.05),
+                          )
+                        : natExitNum + Math.max(0.05, natExitNum * 0.05)
+                  const bufferExit = (Math.round(rawBufferExit * 100) / 100).toFixed(2)
+                  const closeLimitStr = closeLimitDrafts[pos.position_id] ?? bufferExit
+                  const parsedClose = Math.round(Number(closeLimitStr) * 100) / 100
+                  const closeValid =
+                    Number.isFinite(parsedClose) &&
+                    parsedClose >= 0.01 &&
+                    (width === null || parsedClose < width)
+                  const setCloseDraft = (value: string) =>
+                    setCloseLimitDrafts((prev) => ({ ...prev, [pos.position_id]: value }))
+
+                  return (
+                    <div key={pos.position_id} className="opt-pos-card">
+                      <div className="opt-pos-top">
+                        <div>
+                          <strong>
+                            {pos.symbol} · {pos.strategy_label}
+                          </strong>
+                          <small>
+                            {pos.contracts}x · Exp {pos.expiration} ({pos.dte} DTE) ·{' '}
+                            {pos.legs.map((l) => `${l.side} ${l.strike}${l.right}`).join(' / ')}
+                          </small>
+                        </div>
+                        <button
+                          type="button"
+                          className="button button-quiet"
+                          disabled={busy || !closeValid}
+                          onClick={() =>
+                            void handleClosePosition(
+                              pos.position_id,
+                              closeValid ? parsedClose : undefined,
+                            )
+                          }
                         >
-                          ${pos.unrealized_pnl_usd} ({pos.pnl_pct >= 0 ? '+' : ''}
-                          {pos.pnl_pct}%)
-                        </strong>
-                      </span>
-                      <span>
-                        Rules{' '}
-                        <strong>
-                          TP +{pos.exit_rules.take_profit_pct}% / SL -{pos.exit_rules.stop_loss_pct}%
-                          / DTE &le; {pos.exit_rules.min_dte_exit}d
-                        </strong>
-                      </span>
+                          {closingId === pos.position_id ? (
+                            <LoaderCircle size={14} className="spinning" />
+                          ) : null}
+                          Close position
+                        </button>
+                      </div>
+                      <div className="opt-pos-metrics">
+                        <span>
+                          Entry <strong>${pos.entry_price}</strong>
+                        </span>
+                        <span>
+                          Mid mark <strong>${pos.mark_price}</strong>
+                        </span>
+                        <span>
+                          Natural exit <strong>~${natExit}</strong>
+                        </span>
+                        <span>
+                          Unrealized P&amp;L{' '}
+                          <strong
+                            className={Number(pos.unrealized_pnl_usd) >= 0 ? 'positive' : 'negative'}
+                          >
+                            ${pos.unrealized_pnl_usd} ({pos.pnl_pct >= 0 ? '+' : ''}
+                            {pos.pnl_pct}%)
+                          </strong>
+                        </span>
+                        <span>
+                          Rules{' '}
+                          <strong>
+                            TP +{pos.exit_rules.take_profit_pct}% / SL -{pos.exit_rules.stop_loss_pct}%
+                            / DTE &le; {pos.exit_rules.min_dte_exit}d
+                          </strong>
+                        </span>
+                      </div>
+                      <div className="opt-close-controls">
+                        <label htmlFor={`close-limit-${pos.position_id}`}>Close limit</label>
+                        <input
+                          id={`close-limit-${pos.position_id}`}
+                          className="opt-close-input"
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          disabled={busy}
+                          value={closeLimitStr}
+                          onChange={(e) => setCloseDraft(e.target.value)}
+                        />
+                        <div className="opt-limit-presets">
+                          <button
+                            type="button"
+                            className={`opt-preset-btn ${closeLimitStr === bufferExit ? 'active' : ''}`}
+                            disabled={busy}
+                            onClick={() => setCloseDraft(bufferExit)}
+                          >
+                            Fast buffer (${bufferExit})
+                          </button>
+                          <button
+                            type="button"
+                            className={`opt-preset-btn ${closeLimitStr === natExit ? 'active' : ''}`}
+                            disabled={busy}
+                            onClick={() => setCloseDraft(natExit)}
+                          >
+                            Natural (${natExit})
+                          </button>
+                          <button
+                            type="button"
+                            className={`opt-preset-btn ${closeLimitStr === midExit ? 'active' : ''}`}
+                            disabled={busy}
+                            onClick={() => setCloseDraft(midExit)}
+                          >
+                            Mid (${midExit})
+                          </button>
+                        </div>
+                        {!closeValid && (
+                          <span className="opt-limit-hint is-error">
+                            Enter at least $0.01
+                            {width !== null ? ` and below $${width.toFixed(2)}` : ''}.
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
           </section>

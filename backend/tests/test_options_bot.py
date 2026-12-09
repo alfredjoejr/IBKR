@@ -146,6 +146,35 @@ class OptionsCandidateBuilderTests(unittest.TestCase):
         for cand in candidates:
             self.assertLessEqual(Decimal(cand["max_loss_usd"]), Decimal("200.00"))
             self.assertGreaterEqual(cand["contracts"], 1)
+            self.assertIn("spread_drag_pct", cand)
+
+    def test_select_best_spread_prefers_tighter_bid_ask_spread_strikes(self) -> None:
+        exp = _future_exp(30)
+        # Wide-spread 125/120 vs tighter 124/119 near 3.5% target width on spot=126.00
+        puts = [
+            {"strike": Decimal("119.00"), "bid": Decimal("3.10"), "ask": Decimal("3.20"), "mid": Decimal("3.15"), "iv_pct": 38.0},
+            {"strike": Decimal("120.00"), "bid": Decimal("3.45"), "ask": Decimal("3.85"), "mid": Decimal("3.65"), "iv_pct": 38.5},
+            {"strike": Decimal("124.00"), "bid": Decimal("4.90"), "ask": Decimal("5.00"), "mid": Decimal("4.95"), "iv_pct": 39.0},
+            {"strike": Decimal("125.00"), "bid": Decimal("5.15"), "ask": Decimal("5.55"), "mid": Decimal("5.35"), "iv_pct": 39.5},
+        ]
+        settings = OptionsAnalyzeRequest(
+            symbol="NVDA",
+            max_loss_usd=Decimal("300.00"),
+            allowed_strategies="spreads_only",
+        )
+        candidates, _ = build_option_candidates(
+            symbol="NVDA",
+            spot_price=Decimal("126.00"),
+            expiration=exp,
+            dte=30,
+            calls=[],
+            puts=puts,
+            settings=settings,
+        )
+        bear_put = next(c for c in candidates if c["strategy"] == "bear_put_spread")
+        strikes = [leg["strike"] for leg in bear_put["legs"]]
+        self.assertEqual(strikes, ["124.00", "119.00"])
+        self.assertLessEqual(bear_put["spread_drag_pct"], 12.0)
 
 
 class OptionsBotManagerTests(unittest.TestCase):
@@ -535,6 +564,77 @@ class OptionsBotManagerTests(unittest.TestCase):
         self.assertEqual(used_model, "gemini-fast-test")
         self.assertEqual(decision.action, "propose_trade")
         self.assertEqual(decision.candidate_id, "MSFT-BULL-CALL")
+
+    def test_close_position_uses_fresh_natural_bid_buffer_and_supports_override(self) -> None:
+        async def run() -> None:
+            exp = _future_exp(30)
+            close_session = SimpleNamespace(
+                connect=AsyncMock(),
+                cancel_bot_orders=AsyncMock(),
+                place_options_order=AsyncMock(
+                    side_effect=[("Filled", Decimal("1.48")), ("Filled", Decimal("1.46"))]
+                ),
+                close=AsyncMock(),
+            )
+            fresh_quotes = {
+                "P:125.00": {"bid": Decimal("5.20"), "ask": Decimal("5.40"), "mid": Decimal("5.30")},
+                "P:120.00": {"bid": Decimal("3.55"), "ask": Decimal("3.71"), "mid": Decimal("3.63")},
+            }
+            manager = OptionsBotManager(
+                chain_mark_fetcher=lambda _sym, _exp: fresh_quotes,
+                rth_checker=lambda: True,
+                session_factory=lambda: close_session,
+                state_store=_make_store(),
+            )
+            manager._owner_id = "u-1"
+            manager._access_token = "tok-1"
+            base_pos = {
+                "opened_at": datetime.now(timezone.utc).isoformat(),
+                "symbol": "NVDA",
+                "strategy": "bear_put_spread",
+                "strategy_label": "Bear Put Debit Spread",
+                "structure": "debit",
+                "expiration": exp,
+                "dte": 30,
+                "legs": [
+                    {"side": "BUY", "right": "P", "strike": "125.00", "bid": "5.20", "ask": "5.40", "mid": "5.30"},
+                    {"side": "SELL", "right": "P", "strike": "120.00", "bid": "3.55", "ask": "3.71", "mid": "3.63"},
+                ],
+                "contracts": 1,
+                "entry_price": "1.85",
+                "mark_price": "1.67",
+                "max_loss_usd": "185.00",
+                "max_profit_usd": "315.00",
+                "unrealized_pnl_usd": "-18.00",
+                "pnl_pct": -9.7,
+                "exit_rules": {"take_profit_pct": 40, "stop_loss_pct": 50, "min_dte_exit": 3},
+                "order_ref": "GF-OPT-nvda1",
+            }
+            manager._state["open_positions"] = [
+                {**base_pos, "position_id": "nvda-auto"},
+                {**base_pos, "position_id": "nvda-override"},
+            ]
+            user = SimpleNamespace(id="u-1", access_token="tok-1")
+
+            # Natural bid = 5.20 - 3.71 = 1.49; 5% buffer = 0.07 -> 1.42 (<= 1.44, well below old 1.59)
+            snap1 = await manager.close_position(user, "nvda-auto")
+            self.assertEqual(len(snap1["open_positions"]), 1)
+            auto_limit = close_session.place_options_order.await_args_list[0].kwargs["limit_price"]
+            self.assertLessEqual(auto_limit, Decimal("1.44"))
+
+            # Reject limit override >= spread width ($5.00)
+            with self.assertRaises(BotSafetyError):
+                await manager.close_position(user, "nvda-override", limit_price=Decimal("5.00"))
+
+            # Valid explicit close limit override forwards exact price
+            snap2 = await manager.close_position(user, "nvda-override", limit_price=Decimal("1.45"))
+            self.assertEqual(len(snap2["open_positions"]), 0)
+            self.assertEqual(
+                close_session.place_options_order.await_args_list[1].kwargs["limit_price"],
+                Decimal("1.45"),
+            )
+
+        asyncio.run(run())
 
 
 class IBKROptionsExecutionTests(unittest.TestCase):
