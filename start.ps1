@@ -88,3 +88,31 @@ if (-not $backendReady) {
 }
 
 Write-Host 'Backend is ready at http://127.0.0.1:8000/api/health.'
+
+$frontendUrl = 'http://localhost:5173'
+$frontendReady = $false
+$frontendDeadline = [DateTime]::UtcNow.AddSeconds(30)
+while ([DateTime]::UtcNow -lt $frontendDeadline) {
+    try {
+        $resp = Invoke-WebRequest -Uri $frontendUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        if ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 400) {
+            $frontendReady = $true
+            break
+        }
+    } catch [System.Net.Http.HttpRequestException] {
+        # The frontend dev server may still be starting.
+    } catch [System.Threading.Tasks.TaskCanceledException] {
+        # The frontend dev server may still be starting.
+    } catch [System.Net.WebException] {
+        # Windows PowerShell reports connection failures as WebException.
+    }
+
+    Start-Sleep -Milliseconds 500
+}
+
+if (-not $frontendReady) {
+    throw "Frontend did not become ready at $frontendUrl within 30 seconds. Inspect frontend PowerShell window (process $($frontendWindow.Id)) for the startup error."
+}
+
+Start-Process $frontendUrl
+Write-Host "Frontend is ready; opened $frontendUrl in your default browser."
