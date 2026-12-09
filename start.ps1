@@ -33,7 +33,7 @@ if (-not (Test-Path (Join-Path $projectRoot 'node_modules'))) {
 $escapedPython = $pythonPath.Replace("'", "''")
 $escapedNpm = $npmCommand.Source.Replace("'", "''")
 $backendCommand = "Set-Location -LiteralPath '$escapedRoot'; & '$escapedPython' -m uvicorn backend.app.main:app --reload; if (`$LASTEXITCODE -ne 0) { Write-Error ('Backend exited with code {0}.' -f `$LASTEXITCODE) }"
-$frontendCommand = "Set-Location -LiteralPath '$escapedRoot'; & '$escapedNpm' run dev; if (`$LASTEXITCODE -ne 0) { Write-Error ('Frontend exited with code {0}.' -f `$LASTEXITCODE) }"
+$frontendCommand = "Set-Location -LiteralPath '$escapedRoot'; & '$escapedNpm' run dev -- --bypass-lock; if (`$LASTEXITCODE -ne 0) { Write-Error ('Frontend exited with code {0}.' -f `$LASTEXITCODE) }"
 $terminalName = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
 $terminal = Join-Path $PSHOME $terminalName
 
