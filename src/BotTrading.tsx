@@ -24,7 +24,7 @@ import './BotTrading.css'
 const initialSettings: PaperBotSettings = {
   symbol: 'MSFT',
   strategy: 'grid',
-  budget: 100,
+  budget: 2500,
   poll_interval_seconds: 30,
   cache_ttl_seconds: 10,
   trend_window: 5,
@@ -32,6 +32,7 @@ const initialSettings: PaperBotSettings = {
   grid_levels: 6,
   stop_loss_flatten: true,
   above_spot_mode: 'dip_only',
+  allow_fractional_shares: false,
 }
 
 const stateLabels: Record<PaperBotStatus['state'], string> = {
@@ -426,6 +427,21 @@ function BotTrading() {
               }
             />
             <span>Sell bot-bought shares automatically if hard stop-loss triggers</span>
+          </label>
+
+          <label className="bot-checkbox">
+            <input
+              type="checkbox"
+              checked={Boolean(settings.allow_fractional_shares)}
+              disabled={active || busy}
+              onChange={(event) =>
+                setSettings((current) => ({
+                  ...current,
+                  allow_fractional_shares: event.target.checked,
+                }))
+              }
+            />
+            <span>Allow fractional shares (requires IBKR fractional trading permission)</span>
           </label>
 
           {preview && (

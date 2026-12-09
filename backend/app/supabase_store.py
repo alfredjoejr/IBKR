@@ -24,6 +24,10 @@ DEFAULT_WATCHLIST_SYMBOLS = [
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")
 
 
+class WatchlistStoreError(RuntimeError):
+    pass
+
+
 def _supabase_rest_headers(user: AuthenticatedUser) -> tuple[str, dict[str, str]] | None:
     url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
     anon_key = os.getenv("SUPABASE_ANON_KEY", "").strip()
@@ -103,10 +107,18 @@ async def save_user_watchlist_symbols(
                 },
                 json=payload,
             )
-        if response.status_code in {200, 201}:
+    except httpx.RequestError as exc:
+        raise WatchlistStoreError("Could not save watchlist symbols to Supabase.") from exc
+
+    if response.status_code not in {200, 201, 204}:
+        raise WatchlistStoreError(
+            f"Watchlist save failed with HTTP {response.status_code}."
+        )
+    if response.status_code in {200, 201}:
+        try:
             rows = response.json()
             if isinstance(rows, list) and rows:
                 return _sanitize_symbols(rows[0].get("symbols"))
-    except (httpx.RequestError, ValueError):
-        pass
+        except ValueError:
+            pass
     return sanitized

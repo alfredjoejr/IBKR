@@ -35,7 +35,11 @@ from .options_bot import (
 )
 from .providers import BrokerError, IBKRPaperBroker, fetch_finnhub_quote
 from .research import MAX_SYMBOLS, FinnhubResearchProvider, ResearchProviderError, run_research
-from .supabase_store import get_user_watchlist_symbols, save_user_watchlist_symbols
+from .supabase_store import (
+    WatchlistStoreError,
+    get_user_watchlist_symbols,
+    save_user_watchlist_symbols,
+)
 from .watchlist import get_company_fundamentals, get_watchlist, search_symbols
 
 WATCHLIST_SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")
@@ -82,7 +86,7 @@ class ResearchRequest(BaseModel):
 
 
 class WatchlistSymbolsRequest(BaseModel):
-    symbols: list[str] = Field(min_length=1, max_length=30)
+    symbols: list[str] = Field(min_length=0, max_length=30)
 
     @field_validator("symbols")
     @classmethod
@@ -96,8 +100,6 @@ class WatchlistSymbolsRequest(BaseModel):
             if sym not in seen:
                 seen.add(sym)
                 cleaned.append(sym)
-        if not cleaned:
-            raise ValueError("Provide at least one ticker symbol.")
         return cleaned
 
 
@@ -121,6 +123,8 @@ class PortfolioService:
             return positions
 
         async def enrich(position: dict[str, Any]) -> dict[str, Any]:
+            if position.get("sec_type") == "OPT":
+                return position
             try:
                 quote = await fetch_finnhub_quote(position["symbol"], self.finnhub_api_key)
             except BrokerError:
@@ -130,7 +134,9 @@ class PortfolioService:
             updated["market_value"] = quote["current_price"] * float(position["quantity"])
             if quote["change_pct"] is not None:
                 updated["change_pct"] = quote["change_pct"]
-            if updated["avg_cost"] is not None and updated["unrealized_pnl"] is None:
+            if quote.get("change") is not None:
+                updated["day_pnl"] = quote["change"] * float(position["quantity"])
+            if updated["avg_cost"] is not None:
                 updated["unrealized_pnl"] = (
                     quote["current_price"] - float(updated["avg_cost"])
                 ) * float(position["quantity"])
@@ -142,7 +148,16 @@ class PortfolioService:
     async def dashboard(self) -> dict[str, Any]:
         account, positions = await self.broker.get_account_and_positions()
         positions = await self._enrich_positions_with_live_quotes(positions)
-        symbol = positions[0]["symbol"] if positions else "SPY"
+        if account.get("daily_pnl") is None:
+            day_pnls = [
+                pos["day_pnl"]
+                for pos in positions
+                if pos.get("day_pnl") is not None
+            ]
+            if day_pnls:
+                account = {**account, "daily_pnl": round(sum(day_pnls), 2)}
+        stock_positions = [p for p in positions if p.get("sec_type", "STK") == "STK"]
+        symbol = stock_positions[0]["symbol"] if stock_positions else "SPY"
         return {
             "mode": self.mode,
             "last_updated": datetime.now(timezone.utc).strftime("%H:%M UTC"),
@@ -304,6 +319,17 @@ async def paper_bot_start(
     settings: BotConfiguration,
     user: AuthenticatedUser = Depends(require_authenticated_user),
 ) -> dict[str, Any]:
+    opt_snap = await options_bot_manager.snapshot()
+    if any(
+        p.get("symbol") == settings.symbol for p in opt_snap.get("open_positions", [])
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"An open options bot position exists on {settings.symbol}; "
+                "close it before starting the stock grid bot on the same symbol."
+            ),
+        )
     try:
         return await bot_manager.start(user, settings)
     except BotOwnershipError as exc:
@@ -386,6 +412,21 @@ async def options_bot_approve(
     payload: OptionsApproveRequest,
     user: AuthenticatedUser = Depends(require_authenticated_user),
 ) -> dict[str, Any]:
+    opt_snap = await options_bot_manager.snapshot()
+    proposal = opt_snap.get("active_proposal") or {}
+    stock_snap = await bot_manager.snapshot()
+    if (
+        proposal.get("proposal_id") == payload.proposal_id
+        and stock_snap.get("state") in {"starting", "running"}
+        and stock_snap.get("symbol") == proposal.get("symbol")
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"The stock paper bot is actively running on {proposal['symbol']}; "
+                "stop it before opening options on the same symbol."
+            ),
+        )
     return await _run_options_bot_action(
         options_bot_manager.approve_proposal(
             user,
@@ -481,7 +522,10 @@ async def watchlist_symbols_put(
     request: WatchlistSymbolsRequest,
     user: AuthenticatedUser = Depends(require_authenticated_user),
 ) -> dict[str, list[str]]:
-    return {"symbols": await save_user_watchlist_symbols(user, request.symbols)}
+    try:
+        return {"symbols": await save_user_watchlist_symbols(user, request.symbols)}
+    except WatchlistStoreError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/api/watchlist")

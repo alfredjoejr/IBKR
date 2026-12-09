@@ -124,7 +124,10 @@ class PaperBotEvaluationTests(unittest.TestCase):
             manager = _ready_manager(quote_fetcher)
             manager._session = session
             manager._owner_id = "user-1"
-            manager._settings = BotConfiguration(budget=Decimal("25"))
+            manager._settings = BotConfiguration(
+                budget=Decimal("25"),
+                allow_fractional_shares=True,
+            )
             manager._prices.extend([90.0, 92.0, 94.0, 96.0])
 
             await manager.evaluate_once()
@@ -252,7 +255,10 @@ class PaperBotEvaluationTests(unittest.TestCase):
             )
             manager._session = session
             manager._owner_id = "user-1"
-            manager._settings = BotConfiguration(budget=Decimal("25"))
+            manager._settings = BotConfiguration(
+                budget=Decimal("25"),
+                allow_fractional_shares=True,
+            )
             manager._order_ref = "GF-BOT-0123456789abcdef0123"
             manager._prices.extend([50.0, 51.0, 52.0, 53.0])
 
@@ -272,7 +278,7 @@ class PaperBotEvaluationTests(unittest.TestCase):
 class BotConfigurationTests(unittest.TestCase):
     def test_risk_settings_are_bounded(self) -> None:
         with self.assertRaises(ValueError):
-            BotConfiguration(budget=Decimal("1000"))
+            BotConfiguration(budget=Decimal("1001"))
         with self.assertRaises(ValueError):
             BotConfiguration(poll_interval_seconds=1)
         with self.assertRaises(ValueError):
@@ -355,7 +361,7 @@ class PaperBotLifecycleTests(unittest.TestCase):
                     return_value={
                         "state": "running",
                         "symbol": "AAPL",
-                        "budget": "1000",
+                        "budget": "2000",
                         "metrics": {"evaluations": 9_999_999_999},
                         "activity": [
                             {"at": "2026-01-01T00:00:00+00:00", "event": str(index)}
@@ -698,6 +704,7 @@ class GridTradingBotTests(unittest.TestCase):
                 lower_price=Decimal("90.00"),
                 upper_price=Decimal("110.00"),
                 stop_loss_price=Decimal("85.00"),
+                allow_fractional_shares=True,
             )
             manager._state["symbol"] = "AAPL"
             manager._state["strategy"] = "grid"
@@ -765,6 +772,7 @@ class GridTradingBotTests(unittest.TestCase):
                 upper_price=Decimal("120.00"),
                 stop_loss_price=Decimal("85.00"),
                 stop_loss_flatten=True,
+                allow_fractional_shares=True,
             )
             manager._state["symbol"] = "NVDA"
             manager._state["strategy"] = "grid"
@@ -907,10 +915,12 @@ class GridTradingBotTests(unittest.TestCase):
     def test_grid_budget_allows_up_to_5000_while_trend_caps_at_100(self) -> None:
         cfg = BotConfiguration(strategy="grid", budget=Decimal("2000.00"))
         self.assertEqual(cfg.budget, Decimal("2000.00"))
+        trend_cfg = BotConfiguration(strategy="trend", budget=Decimal("1000.00"))
+        self.assertEqual(trend_cfg.budget, Decimal("1000.00"))
         with self.assertRaises(ValueError):
             BotConfiguration(strategy="grid", budget=Decimal("6000.00"))
         with self.assertRaises(ValueError):
-            BotConfiguration(strategy="trend", budget=Decimal("1000.00"))
+            BotConfiguration(strategy="trend", budget=Decimal("1001.00"))
 
     def test_us_rth_checker_handles_open_closed_and_weekend(self) -> None:
         eastern = ZoneInfo("America/New_York")
@@ -920,10 +930,14 @@ class GridTradingBotTests(unittest.TestCase):
         self.assertFalse(is_us_regular_trading_hours(datetime(2026, 12, 7, 16, 0, tzinfo=eastern)))
         # 2026-12-05 is a Saturday
         self.assertFalse(is_us_regular_trading_hours(datetime(2026, 12, 5, 12, 0, tzinfo=eastern)))
+        # Holidays: Good Friday 2026-04-03, Thanksgiving 2026-11-26, Christmas 2026-12-25
+        self.assertFalse(is_us_regular_trading_hours(datetime(2026, 4, 3, 12, 0, tzinfo=eastern)))
+        self.assertFalse(is_us_regular_trading_hours(datetime(2026, 11, 26, 12, 0, tzinfo=eastern)))
+        self.assertFalse(is_us_regular_trading_hours(datetime(2026, 12, 25, 12, 0, tzinfo=eastern)))
 
     def test_closed_market_hours_skips_orders_without_error(self) -> None:
         async def run() -> None:
-            now = datetime.now(timezone.utc)
+            stale_time = datetime.now(timezone.utc) - timedelta(hours=12)
             session = SimpleNamespace(
                 account="DU123456",
                 positions=AsyncMock(return_value=[]),
@@ -931,17 +945,15 @@ class GridTradingBotTests(unittest.TestCase):
                 cancel_bot_orders=AsyncMock(),
                 place_order=AsyncMock(),
             )
-            manager = _ready_manager(
-                AsyncMock(
-                    return_value={
-                        "symbol": "MSFT",
-                        "current_price": 450.0,
-                        "observed_at": now.isoformat(),
-                        "retrieved_at": now.isoformat(),
-                    }
-                ),
-                rth_open=False,
+            quote_mock = AsyncMock(
+                return_value={
+                    "symbol": "MSFT",
+                    "current_price": 450.0,
+                    "observed_at": stale_time.isoformat(),
+                    "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                }
             )
+            manager = _ready_manager(quote_mock, rth_open=False)
             manager._session = session
             manager._owner_id = "user-1"
             manager._settings = BotConfiguration(
@@ -958,8 +970,11 @@ class GridTradingBotTests(unittest.TestCase):
             await manager.evaluate_once()
             snapshot = await manager.snapshot()
             self.assertEqual(snapshot["state"], "running")
+            self.assertIsNone(snapshot["last_error"])
             self.assertIs(snapshot["market_hours_open"], False)
+            self.assertEqual(snapshot["metrics"]["quote_errors"], 0)
             self.assertEqual(snapshot["metrics"]["order_errors"], 0)
+            quote_mock.assert_not_awaited()
             session.place_order.assert_not_awaited()
             waiting_msgs = [
                 item for item in snapshot["activity"] if "regular trading hours closed" in item["event"]
@@ -1094,6 +1109,7 @@ class GridTradingBotTests(unittest.TestCase):
                 lower_price=Decimal("90.00"),
                 upper_price=Decimal("110.00"),
                 above_spot_mode="seed_once",
+                allow_fractional_shares=True,
             )
 
             await manager.evaluate_once()
@@ -1116,5 +1132,165 @@ class GridTradingBotTests(unittest.TestCase):
             self.assertEqual(session_obj.place_order.await_count, 2)
             self.assertEqual(after_sell["metrics"]["grid_sells"], 1)
             self.assertEqual(Decimal(after_sell["realized_pnl"]), expected_pnl)
+
+        asyncio.run(run())
+
+    def test_whole_share_default_blocks_insufficient_start_and_rounds_orders(self) -> None:
+        async def run() -> None:
+            class NoRunManager(PaperBotManager):
+                async def _run(self) -> None:
+                    return None
+
+            manager = NoRunManager(
+                grid_preview_fetcher=AsyncMock(
+                    return_value={
+                        "lower_price": "400.00",
+                        "upper_price": "460.00",
+                        "current_price": "450.00",
+                        "stop_loss_price": "388.00",
+                    }
+                ),
+                state_store=SimpleNamespace(save=AsyncMock(), load=AsyncMock(return_value=None)),
+            )
+            user = SimpleNamespace(id="user-1", access_token="tok-1")
+            # $100 / 5 buy rungs = $20 < $450 spot -> must block start when whole-share default is active
+            with (
+                patch.dict(os.environ, {"IBKR_MODE": "paper", "IBKR_PORT": "4002"}),
+                self.assertRaises(BotSafetyError),
+            ):
+                await manager.start(
+                    user,
+                    BotConfiguration(symbol="MSFT", strategy="grid", budget=Decimal("100.00"), grid_levels=6),
+                )
+
+            # Manual whole-share evaluation buys integer shares (floor($350 / $95) = 3, not 3.684)
+            now = datetime.now(timezone.utc)
+            session = SimpleNamespace(
+                account="DU123456",
+                positions=AsyncMock(return_value=[]),
+                bot_orders=AsyncMock(return_value=[]),
+                cancel_bot_orders=AsyncMock(),
+                place_order=AsyncMock(return_value="Filled"),
+            )
+            eval_manager = _ready_manager(
+                AsyncMock(
+                    return_value={
+                        "symbol": "AAPL",
+                        "current_price": 95.0,
+                        "observed_at": now.isoformat(),
+                        "retrieved_at": now.isoformat(),
+                    }
+                )
+            )
+            eval_manager._session = session
+            eval_manager._owner_id = "user-1"
+            eval_manager._order_ref = "GF-BOT-wholetest00001"
+            eval_manager._settings = BotConfiguration(
+                symbol="AAPL",
+                strategy="grid",
+                budget=Decimal("1400.00"),
+                grid_mode="manual",
+                grid_levels=5,
+                lower_price=Decimal("90.00"),
+                upper_price=Decimal("110.00"),
+                stop_loss_price=Decimal("85.00"),
+                allow_fractional_shares=False,
+            )
+            await eval_manager.evaluate_once()
+            session.place_order.assert_awaited_once()
+            qty = session.place_order.await_args.args[2]
+            self.assertEqual(qty, Decimal("3"))
+
+        asyncio.run(run())
+
+    def test_failed_stop_loss_sell_retries_on_next_cycle_until_filled(self) -> None:
+        async def run() -> None:
+            now = datetime.now(timezone.utc)
+            prices = iter([84.00, 86.00])  # Second cycle even bounces above 85, _stop_loss_triggered still flattens!
+            session = SimpleNamespace(
+                account="DU123456",
+                positions=AsyncMock(
+                    return_value=[
+                        {
+                            "symbol": "NVDA",
+                            "quantity": Decimal("2"),
+                            "sec_type": "STK",
+                            "account": "DU123456",
+                        }
+                    ]
+                ),
+                bot_orders=AsyncMock(return_value=[]),
+                cancel_bot_orders=AsyncMock(),
+                place_order=AsyncMock(side_effect=["Cancelled", "Filled"]),
+            )
+            manager = _ready_manager(
+                AsyncMock(
+                    side_effect=lambda symbol: {
+                        "symbol": symbol,
+                        "current_price": next(prices),
+                        "observed_at": datetime.now(timezone.utc).isoformat(),
+                        "retrieved_at": now.isoformat(),
+                    }
+                )
+            )
+            manager._session = session
+            manager._owner_id = "user-1"
+            manager._order_ref = "GF-BOT-retrySL00001"
+            manager._settings = BotConfiguration(
+                symbol="NVDA",
+                strategy="grid",
+                budget=Decimal("500.00"),
+                grid_mode="manual",
+                grid_levels=4,
+                lower_price=Decimal("90.00"),
+                upper_price=Decimal("120.00"),
+                stop_loss_price=Decimal("85.00"),
+                stop_loss_flatten=True,
+                cache_ttl_seconds=2,
+            )
+            manager._state["stop_loss_price"] = "85.00"
+            manager._state["bot_held_quantity"] = "2"
+            manager._state["grid_rungs"] = [
+                {
+                    "index": 0,
+                    "price": "90.00",
+                    "status": "holding",
+                    "filled_quantity": "2",
+                    "entry_price": "90.00",
+                    "target_sell_price": "100.00",
+                },
+                {
+                    "index": 1,
+                    "price": "100.00",
+                    "status": "sell_only",
+                    "filled_quantity": "0",
+                    "entry_price": None,
+                    "target_sell_price": None,
+                },
+            ]
+
+            await manager.evaluate_once()
+            after_fail = await manager.snapshot()
+            self.assertEqual(after_fail["state"], "degraded")
+            self.assertEqual(after_fail["metrics"]["stop_loss_triggers"], 0)
+            self.assertEqual(Decimal(after_fail["bot_held_quantity"]), Decimal("2"))
+
+            manager._quote_cache._loaded_at.clear()
+            await manager.evaluate_once()
+            after_retry = await manager.snapshot()
+            self.assertEqual(session.place_order.await_count, 2)
+            self.assertEqual(after_retry["state"], "paused")
+            self.assertEqual(after_retry["metrics"]["stop_loss_triggers"], 1)
+            self.assertEqual(Decimal(after_retry["bot_held_quantity"]), Decimal("0"))
+
+        asyncio.run(run())
+
+    def test_status_for_refreshes_owner_access_token(self) -> None:
+        async def run() -> None:
+            manager = _ready_manager(AsyncMock())
+            manager._owner_id = "user-1"
+            manager._access_token = "old-token"
+            await manager.status_for(SimpleNamespace(id="user-1", access_token="fresh-token"))
+            self.assertEqual(manager._access_token, "fresh-token")
 
         asyncio.run(run())

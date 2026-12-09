@@ -169,7 +169,7 @@ function Watchlist() {
     let active = true
     getSavedWatchlistSymbols()
       .then((data) => {
-        if (active && Array.isArray(data.symbols) && data.symbols.length > 0) {
+        if (active && Array.isArray(data.symbols)) {
           setSymbols((current) =>
             JSON.stringify(current) === JSON.stringify(data.symbols)
               ? current
@@ -287,9 +287,18 @@ function Watchlist() {
     const normalized = rawSymbol.trim().toUpperCase()
     if (!normalized) return
     if (!symbols.includes(normalized)) {
+      const previous = symbols
       const next = [...symbols, normalized]
       setSymbols(next)
-      void saveWatchlistSymbols(next).catch(() => {})
+      setError('')
+      void saveWatchlistSymbols(next).catch((saveErr: unknown) => {
+        setSymbols(previous)
+        setError(
+          saveErr instanceof Error
+            ? saveErr.message
+            : 'Unable to save watchlist changes.',
+        )
+      })
     }
     setQuery('')
     setResults([])
@@ -298,13 +307,20 @@ function Watchlist() {
   }
 
   function removeSymbol(symbol: string) {
+    const previous = symbols
     const next = symbols.filter((item) => item !== symbol)
     setSymbols(next)
     setItems((current) => current.filter((item) => item.symbol !== symbol))
     if (next.length === 0) setLoading(false)
-    if (next.length > 0) {
-      void saveWatchlistSymbols(next).catch(() => {})
-    }
+    setError('')
+    void saveWatchlistSymbols(next).catch((saveErr: unknown) => {
+      setSymbols(previous)
+      setError(
+        saveErr instanceof Error
+          ? saveErr.message
+          : 'Unable to save watchlist changes.',
+      )
+    })
   }
 
   function handleSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {

@@ -69,6 +69,7 @@ export type PaperBotSettings = {
   stop_loss_price?: number
   stop_loss_flatten: boolean
   above_spot_mode: 'dip_only' | 'seed_once'
+  allow_fractional_shares?: boolean
 }
 
 export type PaperBotStatus = {
@@ -94,6 +95,7 @@ export type PaperBotStatus = {
   stop_loss_price: string | null
   stop_loss_flatten: boolean
   above_spot_mode: 'dip_only' | 'seed_once'
+  allow_fractional_shares?: boolean
   market_hours_open: boolean | null
   last_price: string | null
   realized_pnl: string

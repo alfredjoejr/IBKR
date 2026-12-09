@@ -29,6 +29,8 @@ import { supabase } from './lib/supabase'
 import {
   askAssistant,
   getDashboard,
+  getOptionsBotStatus,
+  getPaperBotStatus,
   type DashboardData,
 } from './api'
 
@@ -85,8 +87,12 @@ function App() {
       })
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (active) setSession(nextSession)
+      if (event === 'TOKEN_REFRESHED' && nextSession) {
+        void getPaperBotStatus().catch(() => {})
+        void getOptionsBotStatus().catch(() => {})
+      }
     })
     return () => {
       active = false
@@ -581,13 +587,13 @@ function HoldingsTable({
             <th>Price</th>
             {!compact && <th>Avg. cost</th>}
             <th>Market value</th>
-            <th>Today</th>
+            <th>Day change</th>
           </tr>
         </thead>
         <tbody>
           {positions.map((position) => (
             <tr
-              key={position.symbol}
+              key={`${position.symbol}-${position.name}`}
               className={selectedSymbol === position.symbol ? 'selected-row' : ''}
               onClick={() => onSelect(position.symbol)}
             >

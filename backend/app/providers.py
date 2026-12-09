@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 
 FINNHUB_QUOTE_URL = "https://finnhub.io/api/v1/quote"
+PAPER_PORTS = {7497, 4002}
 
 
 class BrokerError(RuntimeError):
@@ -89,14 +92,17 @@ async def fetch_finnhub_quote(
     }
 
 
-_IBKR_LOCK = asyncio.Lock()
+_IBKR_THREAD_LOCK = threading.Lock()
 
 
 async def _read_account_summary_from_ib(ib: Any) -> dict[str, Any]:
     accounts = ib.managedAccounts()
-    if not accounts:
-        raise BrokerError("IBKR did not report a managed paper account.")
-    account = accounts[0]
+    paper_accounts = [
+        acc for acc in accounts if isinstance(acc, str) and acc.startswith("DU")
+    ]
+    if len(paper_accounts) != 1:
+        raise BrokerError("IBKR must report exactly one DU paper account.")
+    account = paper_accounts[0]
     values = await ib.accountSummaryAsync(account)
 
     base_currency = next(
@@ -172,7 +178,7 @@ async def _read_positions_from_ib(ib: Any) -> list[dict[str, Any]]:
     positions = []
     for position in ib.positions():
         contract = position.contract
-        if contract.secType != "STK" or not position.position:
+        if contract.secType not in {"STK", "OPT"} or not position.position:
             continue
         portfolio_item = portfolio.get(contract.conId)
         market_price = (
@@ -180,8 +186,13 @@ async def _read_positions_from_ib(ib: Any) -> list[dict[str, Any]]:
         )
         if market_price is not None and market_price <= 0:
             market_price = None
+        multiplier = (
+            (finite_number(getattr(contract, "multiplier", None)) or 100.0)
+            if contract.secType == "OPT"
+            else 1.0
+        )
         market_value = (
-            market_price * float(position.position)
+            market_price * float(position.position) * multiplier
             if market_price is not None
             else None
         )
@@ -189,10 +200,18 @@ async def _read_positions_from_ib(ib: Any) -> list[dict[str, Any]]:
         unrealized = (
             finite_number(portfolio_item.unrealizedPNL) if portfolio_item else None
         )
+        if contract.secType == "OPT":
+            exp = getattr(contract, "lastTradeDateOrContractMonth", "") or ""
+            strike = getattr(contract, "strike", "")
+            right = getattr(contract, "right", "")
+            display_name = contract.localSymbol or f"{contract.symbol} {exp} {strike}{right}".strip()
+        else:
+            display_name = contract.localSymbol or contract.symbol
         positions.append(
             {
                 "symbol": contract.symbol,
-                "name": contract.localSymbol or contract.symbol,
+                "name": display_name,
+                "sec_type": contract.secType,
                 "quantity": float(position.position),
                 "avg_cost": cost,
                 "market_price": market_price,
@@ -215,13 +234,19 @@ class IBKRPaperBroker:
         self.client_id = client_id
 
     async def _read(self, operation: Any) -> Any:
+        if os.getenv("IBKR_MODE", "paper").strip().lower() != "paper":
+            raise BrokerError("IBKR_MODE must be 'paper' to read IBKR accounts.")
+        if self.port not in PAPER_PORTS:
+            raise BrokerError("IBKR portfolio reader only supports paper ports 7497 and 4002.")
+
         try:
             from ib_async import IB, RequestError
         except ImportError as exc:
             raise BrokerError("IBKR support is unavailable. Install backend requirements.") from exc
 
         try:
-            async with _IBKR_LOCK:
+            await asyncio.to_thread(_IBKR_THREAD_LOCK.acquire)
+            try:
                 ib = IB()
                 try:
                     await ib.connectAsync(
@@ -237,6 +262,8 @@ class IBKRPaperBroker:
                         ib.disconnect()
                     except Exception:
                         pass
+            finally:
+                _IBKR_THREAD_LOCK.release()
         except BrokerError:
             raise
         except (ConnectionError, OSError, TimeoutError, RequestError) as exc:

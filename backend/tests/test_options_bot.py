@@ -693,5 +693,230 @@ class IBKROptionsExecutionTests(unittest.TestCase):
             self.assertEqual(bag_contract.comboLegs[1].action, "SELL")
             self.assertEqual(order_obj.tif, "DAY")
             self.assertFalse(order_obj.outsideRth)
+            self.assertEqual(order_obj.smartComboRoutingParams, [])
+
+        asyncio.run(run())
+
+    def test_partial_combo_fill_after_timeout_raises_safety_error(self) -> None:
+        async def run() -> None:
+            order_obj = SimpleNamespace(
+                clientId=39,
+                account=None,
+                orderRef="",
+                tif="",
+                outsideRth=True,
+            )
+            partial_trade = SimpleNamespace(
+                order=order_obj,
+                orderStatus=SimpleNamespace(status="Cancelled", avgFillPrice=0.0, filled=1),
+                fills=[SimpleNamespace(execution=SimpleNamespace(side="BOT"))],
+            )
+
+            class FakeIB:
+                async def qualifyContractsAsync(self, contract: object) -> list[object]:
+                    contract.conId = 1001 if getattr(contract, "strike", 0) == 450.0 else 1002
+                    return [contract]
+
+                def placeOrder(self, _contract: object, _placed_order: object) -> object:
+                    return partial_trade
+
+                def isConnected(self) -> bool:
+                    return True
+
+            session = IBKROptionsExecutionSession(host="127.0.0.1", port=4002, client_id=39)
+            session.ib = FakeIB()
+            session.account = "DU123456"
+
+            with patch("ib_async.LimitOrder", return_value=order_obj):
+                with self.assertRaises(BotSafetyError) as ctx:
+                    await session.place_options_order(
+                        symbol="MSFT",
+                        expiration="2027-01-15",
+                        legs=[
+                            {"side": "SELL", "right": "P", "strike": "450.00"},
+                            {"side": "BUY", "right": "P", "strike": "440.00"},
+                        ],
+                        structure="credit",
+                        open_or_close="OPEN",
+                        contracts=1,
+                        limit_price=Decimal("1.40"),
+                        order_ref="GF-OPT-partial1234",
+                    )
+            self.assertIn("Partial combo leg fill", str(ctx.exception))
+
+        asyncio.run(run())
+
+
+class OptionsSafetyHardeningTests(unittest.TestCase):
+    def test_earnings_blackout_fails_closed_without_finnhub_data(self) -> None:
+        exp = _future_exp(30)
+        calls, puts = _sample_chain()
+        settings = OptionsAnalyzeRequest(symbol="MSFT", max_loss_usd=Decimal("500.00"), earnings_blackout=True)
+        candidates, reason = build_option_candidates(
+            symbol="MSFT",
+            spot_price=Decimal("450.00"),
+            expiration=exp,
+            dte=30,
+            calls=calls,
+            puts=puts,
+            settings=settings,
+            earnings_checked=False,
+        )
+        self.assertEqual(candidates, [])
+        self.assertIsNotNone(reason)
+        self.assertIn("could not be verified", reason or "")
+
+    def test_approve_guards_against_tampered_same_side_legs_unmanaged_positions_and_close_errors(self) -> None:
+        async def run() -> None:
+            exp = _future_exp(30)
+            manager = OptionsBotManager(
+                rth_checker=lambda: True,
+                state_store=_make_store(),
+            )
+            user = SimpleNamespace(id="u-1", access_token="tok-1")
+            manager._owner_id = "u-1"
+            manager._access_token = "tok-1"
+            manager._state["active_proposal"] = {
+                "proposal_id": "prop-tampered1",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+                "symbol": "MSFT",
+                "action": "propose_trade",
+                "candidate": {
+                    "strategy": "bear_call_spread",
+                    "strategy_label": "Tampered Short",
+                    "structure": "credit",
+                    "expiration": exp,
+                    "legs": [
+                        {"side": "SELL", "right": "C", "strike": "455.00"},
+                        {"side": "SELL", "right": "C", "strike": "465.00"},
+                    ],
+                    "contracts": 1,
+                    "limit_price": "1.20",
+                    "max_loss_usd": "880.00",
+                    "max_profit_usd": "120.00",
+                },
+                "max_loss_budget_usd": "900.00",
+                "exit_rules": {"take_profit_pct": 40, "stop_loss_pct": 50, "min_dte_exit": 3},
+            }
+            with self.assertRaises(BotSafetyError):
+                await manager.approve_proposal(user, "prop-tampered1")
+
+            # Valid proposal but unmanaged option exists in IBKR -> blocked
+            unmanaged_session = SimpleNamespace(
+                connect=AsyncMock(),
+                option_positions=AsyncMock(
+                    return_value=[
+                        {
+                            "symbol": "MSFT",
+                            "expiration": exp.replace("-", ""),
+                            "strike": Decimal("440.00"),
+                            "right": "P",
+                            "quantity": Decimal("-1"),
+                        }
+                    ]
+                ),
+                cancel_bot_orders=AsyncMock(),
+                place_options_order=AsyncMock(),
+                close=AsyncMock(),
+            )
+            manager_unmanaged = OptionsBotManager(
+                rth_checker=lambda: True,
+                session_factory=lambda: unmanaged_session,
+                state_store=_make_store(),
+            )
+            manager_unmanaged._owner_id = "u-1"
+            manager_unmanaged._access_token = "tok-1"
+            manager_unmanaged._state["active_proposal"] = {
+                **manager._state["active_proposal"],
+                "proposal_id": "prop-valid1234",
+                "candidate": {
+                    **manager._state["active_proposal"]["candidate"],
+                    "legs": [
+                        {"side": "SELL", "right": "C", "strike": "455.00"},
+                        {"side": "BUY", "right": "C", "strike": "465.00"},
+                    ],
+                },
+            }
+            with self.assertRaises(BotSafetyError):
+                await manager_unmanaged.approve_proposal(user, "prop-valid1234")
+            unmanaged_session.place_options_order.assert_not_awaited()
+
+            # Close failure after confirmed fill does NOT drop recorded position
+            flaky_close_session = SimpleNamespace(
+                connect=AsyncMock(),
+                option_positions=AsyncMock(return_value=[]),
+                cancel_bot_orders=AsyncMock(),
+                place_options_order=AsyncMock(return_value=("Filled", Decimal("1.15"))),
+                close=AsyncMock(side_effect=RuntimeError("cleanup socket hung")),
+            )
+            manager_filled = OptionsBotManager(
+                rth_checker=lambda: True,
+                session_factory=lambda: flaky_close_session,
+                state_store=_make_store(),
+            )
+            manager_filled._owner_id = "u-1"
+            manager_filled._access_token = "tok-1"
+            manager_filled._state["active_proposal"] = {
+                **manager_unmanaged._state["active_proposal"],
+                "proposal_id": "prop-flakyclose",
+            }
+            snap = await manager_filled.approve_proposal(user, "prop-flakyclose")
+            self.assertEqual(len(snap["open_positions"]), 1)
+            self.assertEqual(snap["open_positions"][0]["entry_price"], "1.15")
+
+        asyncio.run(run())
+
+    def test_concurrent_close_guard_blocks_duplicate_close(self) -> None:
+        async def run() -> None:
+            exp = _future_exp(30)
+            gate = asyncio.Event()
+
+            async def slow_place(**_kwargs: object) -> tuple[str, Decimal]:
+                await gate.wait()
+                return ("Filled", Decimal("1.50"))
+
+            slow_session = SimpleNamespace(
+                connect=AsyncMock(),
+                place_options_order=AsyncMock(side_effect=slow_place),
+                close=AsyncMock(),
+            )
+            manager = OptionsBotManager(
+                chain_mark_fetcher=lambda _s, _e: {"C:450.00": {"bid": Decimal("1.48"), "ask": Decimal("1.52"), "mid": Decimal("1.50")}},
+                rth_checker=lambda: True,
+                session_factory=lambda: slow_session,
+                state_store=_make_store(),
+            )
+            user = SimpleNamespace(id="u-1", access_token="tok-1")
+            manager._owner_id = "u-1"
+            manager._access_token = "tok-1"
+            manager._state["open_positions"] = [
+                {
+                    "position_id": "pos-concurrent",
+                    "opened_at": datetime.now(timezone.utc).isoformat(),
+                    "symbol": "MSFT",
+                    "strategy": "long_call",
+                    "strategy_label": "Long Call",
+                    "structure": "debit",
+                    "expiration": exp,
+                    "dte": 30,
+                    "legs": [{"side": "BUY", "right": "C", "strike": "450.00", "bid": "1.48", "ask": "1.52", "mid": "1.50"}],
+                    "contracts": 1,
+                    "entry_price": "1.50",
+                    "mark_price": "1.50",
+                    "max_loss_usd": "150.00",
+                    "max_profit_usd": "Unlimited",
+                    "unrealized_pnl_usd": "0.00",
+                    "pnl_pct": 0.0,
+                    "exit_rules": {"take_profit_pct": 40, "stop_loss_pct": 50, "min_dte_exit": 3},
+                    "order_ref": "GF-OPT-conc1",
+                }
+            ]
+            first = asyncio.create_task(manager.close_position(user, "pos-concurrent"))
+            await asyncio.sleep(0)
+            with self.assertRaises(BotSafetyError):
+                await manager.close_position(user, "pos-concurrent")
+            gate.set()
+            snap = await first
+            self.assertEqual(len(snap["open_positions"]), 0)
 
         asyncio.run(run())

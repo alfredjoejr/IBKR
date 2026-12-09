@@ -24,6 +24,7 @@ from backend.app.research import (
     _normalize_symbols,
     run_research,
 )
+from backend.app.supabase_store import WatchlistStoreError
 from backend.app import watchlist as watchlist_module
 from backend.app.watchlist import clear_watchlist_cache, get_watchlist, search_symbols
 
@@ -1281,3 +1282,162 @@ class AuthSecurityTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["symbol"], "AAPL")
         self.assertEqual(res.json()["grid_levels"], 6)
+
+    def test_paper_only_enforcement_rejects_live_port_and_non_du_account(self) -> None:
+        live_port_broker = IBKRPaperBroker("127.0.0.1", 7496, 19)
+        with patch.dict(os.environ, {"IBKR_MODE": "paper"}):
+            with self.assertRaises(BrokerError):
+                asyncio.run(live_port_broker.get_account_summary())
+
+        class MixedAccountIB:
+            async def connectAsync(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+            def managedAccounts(self) -> list[str]:
+                return ["U123456"]
+
+            def isConnected(self) -> bool:
+                return True
+
+            def disconnect(self) -> None:
+                return None
+
+        paper_broker = IBKRPaperBroker("127.0.0.1", 4002, 19)
+        original_ib = __import__("ib_async").IB
+        __import__("ib_async").IB = MixedAccountIB
+        try:
+            with patch.dict(os.environ, {"IBKR_MODE": "paper"}):
+                with self.assertRaises(BrokerError):
+                    asyncio.run(paper_broker.get_account_summary())
+        finally:
+            __import__("ib_async").IB = original_ib
+
+    def test_cross_event_loop_ibkr_broker_reads_succeed_cleanly(self) -> None:
+        class FakeIB:
+            async def connectAsync(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+            def managedAccounts(self) -> list[str]:
+                return ["DU123456"]
+
+            async def accountSummaryAsync(self, account: str) -> list[SimpleNamespace]:
+                return [
+                    SimpleNamespace(account=account, tag="NetLiquidation", value="50000", currency="USD"),
+                    SimpleNamespace(account=account, tag="TotalCashValue", value="50000", currency="USD"),
+                    SimpleNamespace(account=account, tag="AvailableFunds", value="50000", currency="USD"),
+                ]
+
+            def accountValues(self, _account: str) -> list[SimpleNamespace]:
+                return []
+
+            def isConnected(self) -> bool:
+                return True
+
+            def disconnect(self) -> None:
+                return None
+
+        broker = IBKRPaperBroker("127.0.0.1", 4002, 19)
+        original_ib = __import__("ib_async").IB
+        __import__("ib_async").IB = FakeIB
+        try:
+            first = asyncio.run(broker.get_account_summary())
+            second = asyncio.run(broker.get_account_summary())
+        finally:
+            __import__("ib_async").IB = original_ib
+        self.assertEqual(first["net_liquidation"], 50000.0)
+        self.assertEqual(second["net_liquidation"], 50000.0)
+
+    def test_dashboard_recalculates_unrealized_pnl_daily_pnl_and_preserves_options(self) -> None:
+        async def run() -> dict[str, object]:
+            with patch.dict(os.environ, {"IBKR_MODE": "paper", "FINNHUB_API_KEY": "fh-key"}):
+                service = PortfolioService()
+                service.broker = SimpleNamespace(
+                    get_account_and_positions=AsyncMock(
+                        return_value=(
+                            {
+                                "net_liquidation": 100000.0,
+                                "cash": 90000.0,
+                                "buying_power": 90000.0,
+                                "daily_pnl": None,
+                                "unrealized_pnl": 50.0,
+                                "currency": "USD",
+                            },
+                            [
+                                {
+                                    "symbol": "MSFT",
+                                    "name": "MSFT",
+                                    "sec_type": "STK",
+                                    "quantity": 10.0,
+                                    "avg_cost": 440.0,
+                                    "market_price": 445.0,
+                                    "market_value": 4450.0,
+                                    "unrealized_pnl": 50.0,  # stale IBKR PnL
+                                    "change_pct": None,
+                                },
+                                {
+                                    "symbol": "NVDA",
+                                    "name": "NVDA 20270108 125P",
+                                    "sec_type": "OPT",
+                                    "quantity": 1.0,
+                                    "avg_cost": 185.0,
+                                    "market_price": 1.67,
+                                    "market_value": 167.0,
+                                    "unrealized_pnl": -18.0,
+                                    "change_pct": None,
+                                },
+                            ],
+                        )
+                    ),
+                    get_history=AsyncMock(return_value=[{"date": "Dec 09", "value": 450.0}]),
+                )
+                with patch(
+                    "backend.app.main.fetch_finnhub_quote",
+                    new=AsyncMock(
+                        return_value={
+                            "symbol": "MSFT",
+                            "current_price": 452.0,
+                            "change": 3.5,
+                            "change_pct": 0.78,
+                        }
+                    ),
+                ):
+                    return await service.dashboard()
+
+        dash = asyncio.run(run())
+        self.assertEqual(dash["account"]["daily_pnl"], 35.0)
+        msft = next(p for p in dash["positions"] if p["symbol"] == "MSFT")
+        nvda_opt = next(p for p in dash["positions"] if p["symbol"] == "NVDA")
+        self.assertEqual(msft["unrealized_pnl"], 120.0)
+        self.assertEqual(nvda_opt["sec_type"], "OPT")
+        self.assertEqual(nvda_opt["market_value"], 167.0)
+
+    def test_fundamentals_scales_dividend_yield_and_watchlist_handles_empty_and_errors(self) -> None:
+        fake_ticker = SimpleNamespace(
+            info={
+                "longName": "Microsoft Corporation",
+                "dividendYield": 0.0072,
+                "profitMargins": 0.35,
+            }
+        )
+        with patch("yfinance.Ticker", return_value=fake_ticker):
+            fund = watchlist_module._yahoo_fundamentals("MSFT")
+        self.assertEqual(fund["dividend_yield_pct"], 0.72)
+
+        app.dependency_overrides[require_authenticated_user] = _fake_user
+        try:
+            with patch(
+                "backend.app.main.save_user_watchlist_symbols",
+                new=AsyncMock(return_value=[]),
+            ):
+                ok_empty = TestClient(app).put("/api/watchlist/symbols", json={"symbols": []})
+            self.assertEqual(ok_empty.status_code, 200)
+            self.assertEqual(ok_empty.json(), {"symbols": []})
+
+            with patch(
+                "backend.app.main.save_user_watchlist_symbols",
+                new=AsyncMock(side_effect=WatchlistStoreError("Supabase error")),
+            ):
+                err_res = TestClient(app).put("/api/watchlist/symbols", json={"symbols": ["MSFT"]})
+            self.assertEqual(err_res.status_code, 503)
+        finally:
+            app.dependency_overrides.clear()

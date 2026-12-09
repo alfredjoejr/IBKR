@@ -8,7 +8,7 @@ import os
 import re
 import time
 from collections import deque
-from datetime import datetime, time as dt_time, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
 from typing import Any, Awaitable, Callable, Literal
 from uuid import uuid4
@@ -38,14 +38,89 @@ PERSISTENCE_PAUSE_REASON = (
 US_EASTERN = ZoneInfo("America/New_York")
 
 
+def _observed_holiday(day: date) -> date:
+    if day.weekday() == 5:
+        return day - timedelta(days=1)
+    if day.weekday() == 6:
+        return day + timedelta(days=1)
+    return day
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + (n - 1) * 7)
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> date:
+    if month == 12:
+        last_day = date(year, 12, 31)
+    else:
+        last_day = date(year, month + 1, 1) - timedelta(days=1)
+    offset = (last_day.weekday() - weekday) % 7
+    return last_day - timedelta(days=offset)
+
+
+def _easter_sunday(year: int) -> date:
+    """Compute Gregorian Easter Sunday using Meeus/Jones/Butcher."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _us_market_holidays(year: int) -> set[date]:
+    holidays = {
+        _observed_holiday(date(year, 1, 1)),
+        _nth_weekday(year, 1, 0, 3),  # MLK Jr. Day
+        _nth_weekday(year, 2, 0, 3),  # Presidents' Day
+        _easter_sunday(year) - timedelta(days=2),  # Good Friday
+        _last_weekday(year, 5, 0),  # Memorial Day
+        _observed_holiday(date(year, 6, 19)),  # Juneteenth
+        _observed_holiday(date(year, 7, 4)),  # Independence Day
+        _nth_weekday(year, 9, 0, 1),  # Labor Day
+        _nth_weekday(year, 11, 3, 4),  # Thanksgiving Day
+        _observed_holiday(date(year, 12, 25)),  # Christmas Day
+    }
+    return holidays
+
+
+def _is_us_market_holiday(day: date) -> bool:
+    return day in _us_market_holidays(day.year) or day in _us_market_holidays(day.year + 1)
+
+
 def is_us_regular_trading_hours(now: datetime | None = None) -> bool:
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None or current.utcoffset() is None:
         current = current.replace(tzinfo=timezone.utc)
     eastern = current.astimezone(US_EASTERN)
-    if eastern.weekday() >= 5:
+    if eastern.weekday() >= 5 or _is_us_market_holiday(eastern.date()):
         return False
     return dt_time(9, 30) <= eastern.time() < dt_time(16, 0)
+
+
+def _compute_share_quantity(
+    budget: Decimal,
+    limit_price: Decimal,
+    *,
+    allow_fractional: bool,
+) -> Decimal:
+    if not budget.is_finite() or not limit_price.is_finite() or budget <= 0 or limit_price <= 0:
+        return Decimal("0")
+    if allow_fractional:
+        return (budget / limit_price).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
+    return Decimal(int(budget // limit_price))
 
 
 def _normalize_bot_symbol(raw: str) -> str:
@@ -79,6 +154,7 @@ class BotConfiguration(BaseModel):
     stop_loss_price: Decimal | None = Field(default=None, gt=Decimal("0"))
     stop_loss_flatten: bool = True
     above_spot_mode: Literal["dip_only", "seed_once"] = "dip_only"
+    allow_fractional_shares: bool = False
 
     @field_validator("symbol")
     @classmethod
@@ -99,8 +175,8 @@ class BotConfiguration(BaseModel):
 
     @model_validator(mode="after")
     def validate_grid_bounds(self) -> BotConfiguration:
-        if self.strategy == "trend" and self.budget > Decimal("100"):
-            raise ValueError("Trend strategy budget must be at most $100.")
+        if self.strategy == "trend" and self.budget > Decimal("1000"):
+            raise ValueError("Trend strategy budget must be at most $1,000.")
         if self.strategy == "grid" and self.grid_mode == "manual":
             if self.lower_price is None or self.upper_price is None:
                 raise ValueError("Manual grid mode requires both lower and upper prices.")
@@ -731,6 +807,7 @@ class PaperBotManager:
         self._last_source_timestamp: str | None = None
         self._order_ref = ""
         self._pause_reason: str | None = None
+        self._stop_loss_triggered = False
         self._unknown_stop = False
         self._grid_seeded = False
         self._rth_waiting = False
@@ -753,6 +830,7 @@ class PaperBotManager:
             "stop_loss_price": None,
             "stop_loss_flatten": True,
             "above_spot_mode": "dip_only",
+            "allow_fractional_shares": False,
             "market_hours_open": None,
             "last_price": None,
             "realized_pnl": "0.00",
@@ -857,6 +935,7 @@ class PaperBotManager:
     async def status_for(self, user: AuthenticatedUser) -> dict[str, Any]:
         async with self._lock:
             if self._owner_id == user.id:
+                self._access_token = user.access_token
                 return copy.deepcopy(self._state) | {"activity": list(self._activity)}
         try:
             persisted = await self._state_store.load(user.id, user.access_token)
@@ -946,6 +1025,7 @@ class PaperBotManager:
                     "stop_loss_price": raw.get("stop_loss_price"),
                     "stop_loss_flatten": raw.get("stop_loss_flatten", True),
                     "above_spot_mode": raw.get("above_spot_mode", "dip_only"),
+                    "allow_fractional_shares": raw.get("allow_fractional_shares", False),
                 }
             )
         except (TypeError, ValueError):
@@ -967,6 +1047,7 @@ class PaperBotManager:
                 ),
                 "stop_loss_flatten": config.stop_loss_flatten,
                 "above_spot_mode": config.above_spot_mode,
+                "allow_fractional_shares": config.allow_fractional_shares,
                 "quote_provider": "Finnhub",
                 "persistence_status": "loaded",
             }
@@ -1137,6 +1218,17 @@ class PaperBotManager:
                 above_spot_mode=settings.above_spot_mode,
             )
             resolved_grid_levels = len(grid_rungs)
+            if not settings.allow_fractional_shares and resolved_spot is not None:
+                buy_rung_count = max(1, len(grid_rungs) - 1)
+                per_level_budget = (settings.budget / Decimal(buy_rung_count)).quantize(
+                    Decimal("0.01"), rounding=ROUND_DOWN
+                )
+                if per_level_budget < resolved_spot:
+                    raise BotSafetyError(
+                        f"Per-rung budget (${per_level_budget}) cannot buy 1 whole share of "
+                        f"{settings.symbol} (~${resolved_spot}). Increase budget, reduce grid "
+                        "levels, or enable fractional shares."
+                    )
 
         effective_settings = settings.model_copy(
             update={
@@ -1171,6 +1263,7 @@ class PaperBotManager:
                     "stop_loss_price": str(resolved_stop) if resolved_stop is not None else None,
                     "stop_loss_flatten": effective_settings.stop_loss_flatten,
                     "above_spot_mode": effective_settings.above_spot_mode,
+                    "allow_fractional_shares": effective_settings.allow_fractional_shares,
                     "grid_rungs": grid_rungs,
                     "started_at": datetime.now(timezone.utc).isoformat(),
                     "persistence_status": "saved",
@@ -1203,6 +1296,7 @@ class PaperBotManager:
             self._prices.clear()
             self._last_source_timestamp = None
             self._pause_reason = None
+            self._stop_loss_triggered = False
             self._order_ref = order_ref
             self._stop_event = asyncio.Event()
             self._state = next_state
@@ -1561,7 +1655,8 @@ class PaperBotManager:
             stop_loss = Decimal(str(stop_loss_raw)) if stop_loss_raw is not None else None
             rungs = copy.deepcopy(self._state.get("grid_rungs", []))
 
-        if stop_loss is not None and price <= stop_loss:
+        if (stop_loss is not None and price <= stop_loss) or self._stop_loss_triggered:
+            self._stop_loss_triggered = True
             await session.cancel_bot_orders()
             flattened_msg = ""
             if self._settings.stop_loss_flatten and bot_held > 0 and ibkr_qty > 0:
@@ -1590,7 +1685,22 @@ class PaperBotManager:
                         self._apply_flatten_fill_locked(fill_price, flatten_qty)
                     flattened_msg = f" Flattened {flatten_qty} {symbol} ({result} @ ${fill_price})."
                 else:
-                    flattened_msg = f" Stop-loss sell ended with {result}."
+                    retry_msg = (
+                        f"Hard stop-loss sell for {symbol} ended with {result}; "
+                        "will retry on next cycle while position remains open."
+                    )
+                    async with self._lock:
+                        self._increment_metric_locked("order_errors")
+                        self._state["state"] = "degraded"
+                        self._state["last_error"] = retry_msg
+                        self._activity_locked(retry_msg)
+                    self._log(
+                        "grid_stop_loss_retry_needed",
+                        price=str(price),
+                        status=result,
+                    )
+                    await self._publish(persist=True)
+                    return
 
             async with self._lock:
                 self._increment_metric_locked("stop_loss_triggers")
@@ -1632,12 +1742,10 @@ class PaperBotManager:
                 )
                 combined_budget = min(self._settings.budget, per_level_budget * Decimal(k))
                 limit_price = price.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
-                total_qty = (
-                    (combined_budget / limit_price).quantize(
-                        Decimal("0.000001"), rounding=ROUND_DOWN
-                    )
-                    if limit_price > 0 and combined_budget > 0
-                    else Decimal("0")
+                total_qty = _compute_share_quantity(
+                    combined_budget,
+                    limit_price,
+                    allow_fractional=self._settings.allow_fractional_shares,
                 )
                 if total_qty > 0 and total_qty * limit_price <= self._settings.budget:
                     async with self._lock:
@@ -1660,16 +1768,24 @@ class PaperBotManager:
                         if result == "Filled":
                             self._increment_metric_locked("grid_buys")
                             above_indices = [r["index"] for r in above_rungs]
-                            base_qty = (total_qty / Decimal(k)).quantize(
-                                Decimal("0.000001"), rounding=ROUND_DOWN
-                            )
-                            assigned = Decimal("0")
                             allocations: dict[int, Decimal] = {}
-                            for pos, rung_idx in enumerate(above_indices):
-                                slice_qty = total_qty - assigned if pos == k - 1 else base_qty
-                                assigned += slice_qty
-                                if slice_qty > 0:
-                                    allocations[rung_idx] = slice_qty
+                            if self._settings.allow_fractional_shares:
+                                base_qty = (total_qty / Decimal(k)).quantize(
+                                    Decimal("0.000001"), rounding=ROUND_DOWN
+                                )
+                                assigned = Decimal("0")
+                                for pos, rung_idx in enumerate(above_indices):
+                                    slice_qty = total_qty - assigned if pos == k - 1 else base_qty
+                                    assigned += slice_qty
+                                    if slice_qty > 0:
+                                        allocations[rung_idx] = slice_qty
+                            else:
+                                whole_total = int(total_qty)
+                                base_whole, remainder = divmod(whole_total, k)
+                                for pos, rung_idx in enumerate(above_indices):
+                                    share_slice = base_whole + (1 if pos < remainder else 0)
+                                    if share_slice > 0:
+                                        allocations[rung_idx] = Decimal(share_slice)
                             for target in self._state["grid_rungs"]:
                                 slice_qty = allocations.get(target.get("index"))
                                 if slice_qty:
@@ -1776,12 +1892,10 @@ class PaperBotManager:
                 ),
             )
             limit_price = price.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
-            buy_qty = (
-                (per_level_budget / limit_price).quantize(
-                    Decimal("0.000001"), rounding=ROUND_DOWN
-                )
-                if limit_price > 0 and per_level_budget > 0
-                else Decimal("0")
+            buy_qty = _compute_share_quantity(
+                per_level_budget,
+                limit_price,
+                allow_fractional=self._settings.allow_fractional_shares,
             )
             if (
                 buy_qty > 0
@@ -1849,6 +1963,26 @@ class PaperBotManager:
                 if not persistence_available:
                     await self._publish(persist=True)
                     return
+
+                market_open = self._rth_checker()
+                async with self._lock:
+                    self._state["market_hours_open"] = market_open
+                if not market_open:
+                    async with self._lock:
+                        if self._pause_reason:
+                            self._state["state"] = "paused"
+                            self._state["last_error"] = self._pause_reason
+                        else:
+                            self._state["state"] = "running"
+                            self._state["last_error"] = None
+                            if not self._rth_waiting:
+                                self._rth_waiting = True
+                                self._activity_locked(
+                                    "US regular trading hours closed (09:30–16:00 ET); waiting to trade."
+                                )
+                    await self._publish()
+                    return
+                self._rth_waiting = False
 
                 quote = await self._quote_cache.get(
                     symbol,
@@ -1919,22 +2053,6 @@ class PaperBotManager:
                     await self._publish()
                     return
 
-                market_open = self._rth_checker()
-                async with self._lock:
-                    self._state["market_hours_open"] = market_open
-                if not market_open:
-                    async with self._lock:
-                        self._state["state"] = "running"
-                        self._state["last_error"] = None
-                        if not self._rth_waiting:
-                            self._rth_waiting = True
-                            self._activity_locked(
-                                "US regular trading hours closed (09:30–16:00 ET); waiting to trade."
-                            )
-                    await self._publish()
-                    return
-                self._rth_waiting = False
-
                 if self._settings.strategy == "grid":
                     await self._evaluate_grid_once(session, symbol, price, ibkr_qty)
                     return
@@ -1963,9 +2081,10 @@ class PaperBotManager:
                     raise BrokerError(f"Finnhub returned an invalid {symbol} price.") from exc
                 if limit_price <= 0:
                     raise BrokerError("The quote is below the supported order price increment.")
-                quantity = (self._settings.budget / limit_price).quantize(
-                    Decimal("0.000001"),
-                    rounding=ROUND_DOWN,
+                quantity = _compute_share_quantity(
+                    self._settings.budget,
+                    limit_price,
+                    allow_fractional=self._settings.allow_fractional_shares,
                 )
                 if (
                     not limit_price.is_finite()
@@ -1974,6 +2093,10 @@ class PaperBotManager:
                     or quantity <= 0
                     or quantity * limit_price > self._settings.budget
                 ):
+                    if not self._settings.allow_fractional_shares:
+                        raise BrokerError(
+                            f"Configured budget (${self._settings.budget}) cannot buy 1 whole share of {symbol} at ${limit_price}."
+                        )
                     raise BrokerError(f"The configured budget cannot buy a valid {symbol} fraction.")
                 async with self._lock:
                     self._increment_metric_locked("order_attempts")

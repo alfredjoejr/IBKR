@@ -434,7 +434,7 @@ function OptionsBot() {
                     setForm((prev) => ({ ...prev, stop_loss_pct: Number(e.target.value) }))
                   }
                 />
-                <small>Close automatically if loss reaches threshold.</small>
+                <small>% of debit paid (debit trades) or % of max loss (credit spreads).</small>
               </label>
 
               <label>
@@ -888,8 +888,11 @@ function OptionsBot() {
                         <span>
                           Rules{' '}
                           <strong>
-                            TP +{pos.exit_rules.take_profit_pct}% / SL -{pos.exit_rules.stop_loss_pct}%
-                            / DTE &le; {pos.exit_rules.min_dte_exit}d
+                            TP +{pos.exit_rules.take_profit_pct}%
+                            {pos.structure === 'credit' ? ' credit' : ''} / SL -
+                            {pos.exit_rules.stop_loss_pct}%{' '}
+                            {pos.structure === 'credit' ? 'max loss' : 'debit'} / DTE &le;{' '}
+                            {pos.exit_rules.min_dte_exit}d
                           </strong>
                         </span>
                       </div>

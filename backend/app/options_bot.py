@@ -273,6 +273,58 @@ def _compute_natural_open_price(
     return max(Decimal("0.05"), _round_cent(raw))
 
 
+def _validate_defined_risk_legs(
+    legs: list[dict[str, Any]],
+    structure: Literal["debit", "credit"],
+) -> None:
+    """Enforce single long option or properly-ordered vertical spread (blocks naked/same-side shorts)."""
+    if len(legs) == 1:
+        if structure != "debit":
+            raise BotSafetyError("Single-leg credit options are prohibited.")
+        leg = legs[0]
+        if leg.get("side") != "BUY":
+            raise BotSafetyError("Naked short single-leg options are prohibited.")
+        if leg.get("right") not in {"C", "P"}:
+            raise BotSafetyError("Option leg right must be C or P.")
+        strike = _finite_dec(leg.get("strike"))
+        if strike is None or strike <= 0:
+            raise BotSafetyError("Option leg strike must be a positive number.")
+        return
+
+    if len(legs) != 2:
+        raise BotSafetyError("Only 1-leg or 2-leg defined-risk option structures are allowed.")
+
+    sides = {legs[0].get("side"), legs[1].get("side")}
+    if sides != {"BUY", "SELL"}:
+        raise BotSafetyError(
+            "Vertical spreads must contain one BUY leg and one SELL leg; same-side legs are blocked."
+        )
+    r0, r1 = legs[0].get("right"), legs[1].get("right")
+    if r0 not in {"C", "P"} or r0 != r1:
+        raise BotSafetyError("Vertical spread legs must share the same C or P option right.")
+
+    s0 = _finite_dec(legs[0].get("strike"))
+    s1 = _finite_dec(legs[1].get("strike"))
+    if s0 is None or s1 is None or s0 <= 0 or s1 <= 0 or s0 == s1:
+        raise BotSafetyError("Vertical spread legs must have distinct positive strikes.")
+
+    buy_leg = next(leg for leg in legs if leg["side"] == "BUY")
+    sell_leg = next(leg for leg in legs if leg["side"] == "SELL")
+    buy_strike = Decimal(str(buy_leg["strike"]))
+    sell_strike = Decimal(str(sell_leg["strike"]))
+
+    if structure == "debit":
+        if r0 == "C" and buy_strike >= sell_strike:
+            raise BotSafetyError("Call debit spread must buy the lower strike and sell the higher strike.")
+        if r0 == "P" and buy_strike <= sell_strike:
+            raise BotSafetyError("Put debit spread must buy the higher strike and sell the lower strike.")
+    else:
+        if r0 == "C" and sell_strike >= buy_strike:
+            raise BotSafetyError("Call credit spread must sell the lower strike and buy the higher strike wing.")
+        if r0 == "P" and sell_strike <= buy_strike:
+            raise BotSafetyError("Put credit spread must sell the higher strike and buy the lower strike wing.")
+
+
 def _evaluate_candidate_economics(
     *,
     legs: list[dict[str, Any]],
@@ -281,6 +333,7 @@ def _evaluate_candidate_economics(
     limit_price: Decimal,
 ) -> tuple[Decimal, str, Decimal]:
     """Return (total_max_loss_usd, total_max_profit_str, breakeven_price) for a limit price."""
+    _validate_defined_risk_legs(legs, structure)
     clean_limit = _round_cent(limit_price)
     if clean_limit < Decimal("0.05"):
         raise BotSafetyError("Options limit price must be at least $0.05.")
@@ -393,7 +446,14 @@ def build_option_candidates(
     settings: OptionsAnalyzeRequest,
     days_to_earnings: int | None = None,
     next_earnings_date: str | None = None,
+    earnings_checked: bool = True,
 ) -> tuple[list[dict[str, Any]], str | None]:
+    if settings.earnings_blackout and not earnings_checked:
+        return (
+            [],
+            "Earnings blackout is enabled, but upcoming earnings dates could not be verified "
+            "(configure FINNHUB_API_KEY or disable earnings blackout).",
+        )
     if (
         settings.earnings_blackout
         and days_to_earnings is not None
@@ -821,6 +881,7 @@ async def collect_options_context(
     days_to_earnings: int | None = None
 
     finnhub_key = os.getenv("FINNHUB_API_KEY", "").strip()
+    earnings_checked = False
     if finnhub_key:
         async with httpx.AsyncClient(timeout=10.0) as client:
             provider = FinnhubResearchProvider(client, finnhub_key)
@@ -840,6 +901,7 @@ async def collect_options_context(
             if ratings:
                 analyst_summary = ratings[0]
         if isinstance(catalysts_res, dict) and catalysts_res.get("status") == "available":
+            earnings_checked = True
             events = catalysts_res.get("events") or []
             today = datetime.now(timezone.utc).date()
             upcoming_dates: list[tuple[date, str]] = []
@@ -867,6 +929,7 @@ async def collect_options_context(
         settings=settings,
         days_to_earnings=days_to_earnings,
         next_earnings_date=next_earnings_date,
+        earnings_checked=earnings_checked,
     )
 
     return {
@@ -1096,6 +1159,38 @@ class IBKROptionsExecutionSession:
         await ib.reqOpenOrdersAsync()
         return [trade for trade in ib.openTrades() if self._is_bot_order(trade)]
 
+    async def option_positions(self) -> list[dict[str, Any]]:
+        ib = self._require_ib()
+        await ib.reqPositionsAsync()
+        result: list[dict[str, Any]] = []
+        for pos in ib.positions():
+            if getattr(pos, "account", None) != self.account:
+                continue
+            contract = pos.contract
+            if getattr(contract, "secType", None) != "OPT":
+                continue
+            qty = _finite_dec(getattr(pos, "position", 0))
+            strike = _finite_dec(getattr(contract, "strike", 0))
+            if qty is None or qty == 0 or strike is None or strike <= 0:
+                continue
+            result.append(
+                {
+                    "symbol": str(getattr(contract, "symbol", "")).upper(),
+                    "expiration": str(getattr(contract, "lastTradeDateOrContractMonth", "")),
+                    "strike": _round_cent(strike),
+                    "right": str(getattr(contract, "right", "")).upper(),
+                    "quantity": qty,
+                }
+            )
+        return result
+
+    @staticmethod
+    def _has_partial_combo_fill(trade: Any) -> bool:
+        filled_raw = getattr(getattr(trade, "orderStatus", None), "filled", 0)
+        filled_dec = _finite_dec(filled_raw) or Decimal("0")
+        fills = getattr(trade, "fills", None) or []
+        return filled_dec > 0 or len(fills) > 0
+
     async def cancel_bot_orders(self) -> None:
         orders = await self.bot_orders()
         if len(orders) > MAX_OPTIONS_ORDERS_TO_CANCEL:
@@ -1164,8 +1259,7 @@ class IBKROptionsExecutionSession:
             raise BotSafetyError("Refusing invalid options contract count.")
         if not limit_price.is_finite() or limit_price <= 0:
             raise BotSafetyError("Refusing invalid options limit price.")
-        if len(legs) not in {1, 2}:
-            raise BotSafetyError("Only 1-leg or 2-leg defined-risk option structures are allowed.")
+        _validate_defined_risk_legs(legs, structure)
 
         try:
             from ib_async import Bag, ComboLeg, LimitOrder, Option
@@ -1235,6 +1329,9 @@ class IBKROptionsExecutionSession:
         order.orderRef = order_ref
         order.tif = "DAY"
         order.outsideRth = False
+        if len(legs) == 2:
+            # Explicit empty routing params keeps SMART combo guaranteed instead of NonGuaranteed=1.
+            order.smartComboRoutingParams = []
         try:
             trade = ib.placeOrder(contract, order)
         except Exception as exc:
@@ -1248,14 +1345,25 @@ class IBKROptionsExecutionSession:
             )
             if status == "Filled":
                 self._record_avg_fill_price(trade)
+                return status, self.last_fill_price or clean_limit
+            if len(legs) == 2 and self._has_partial_combo_fill(trade):
+                raise BotSafetyError(
+                    "Partial combo leg fill detected; verify and flatten any stray option leg in IBKR immediately."
+                )
             return status, self.last_fill_price or clean_limit
-        except BotSafetyError:
+        except BotSafetyError as wait_exc:
             if not self._is_bot_order(trade):
+                raise
+            if len(legs) == 2 and self._has_partial_combo_fill(trade) and "Partial combo leg fill" in str(wait_exc):
                 raise
             status = await self._cancel_trade(trade)
             if status == "Filled":
                 self._record_avg_fill_price(trade)
                 return status, self.last_fill_price or clean_limit
+            if len(legs) == 2 and self._has_partial_combo_fill(trade):
+                raise BotSafetyError(
+                    "Partial combo leg fill detected after cancellation; verify and flatten any stray option leg in IBKR immediately."
+                )
             raise BrokerError(
                 "Options order fill timed out; cancellation confirmed and no retry was made."
             )
@@ -1411,6 +1519,7 @@ class OptionsBotManager:
         self._task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
         self._rth_waiting = False
+        self._closing_position_ids: set[str] = set()
 
     @staticmethod
     def _initial_state() -> dict[str, Any]:
@@ -1674,6 +1783,7 @@ class OptionsBotManager:
 
         candidate = proposal["candidate"]
         contracts = int(candidate["contracts"])
+        _validate_defined_risk_legs(candidate["legs"], candidate["structure"])
         effective_limit = (
             _round_cent(limit_price)
             if limit_price is not None
@@ -1698,6 +1808,30 @@ class OptionsBotManager:
         try:
             await session.connect()
             try:
+                if hasattr(session, "option_positions"):
+                    broker_opts = await session.option_positions()
+                    tracked_keys = {
+                        (
+                            pos["symbol"],
+                            str(pos["expiration"]).replace("-", ""),
+                            str(leg["right"]).upper(),
+                            _round_cent(Decimal(str(leg["strike"]))),
+                        )
+                        for pos in open_positions
+                        for leg in pos.get("legs") or []
+                    }
+                    unmanaged = [
+                        b
+                        for b in broker_opts
+                        if b["symbol"] == proposal["symbol"]
+                        and (b["symbol"], b["expiration"], b["right"], b["strike"])
+                        not in tracked_keys
+                    ]
+                    if unmanaged:
+                        raise BotSafetyError(
+                            f"Unmanaged IBKR option position detected for {proposal['symbol']}; "
+                            "reconcile in IBKR before opening a new trade."
+                        )
                 await session.cancel_bot_orders()
                 status, fill_price = await session.place_options_order(
                     symbol=proposal["symbol"],
@@ -1710,7 +1844,13 @@ class OptionsBotManager:
                     order_ref=order_ref,
                 )
             finally:
-                await session.close()
+                try:
+                    await session.close()
+                except Exception as close_exc:
+                    logger.warning(
+                        "options_session_close_failed",
+                        extra={"error_type": type(close_exc).__name__},
+                    )
         except BrokerError as exc:
             async with self._lock:
                 self._state["last_error"] = str(exc)[:300]
@@ -1794,14 +1934,21 @@ class OptionsBotManager:
             )
             if target is None:
                 raise BotSafetyError("Options position was not found.")
+            if position_id in self._closing_position_ids:
+                raise BotSafetyError("This position is already being closed.")
+            self._closing_position_ids.add(position_id)
             target_copy = copy.deepcopy(target)
-        await self._execute_close(
-            user.id,
-            user.access_token,
-            target_copy,
-            reason,
-            limit_price_override=limit_price,
-        )
+        try:
+            await self._execute_close(
+                user.id,
+                user.access_token,
+                target_copy,
+                reason,
+                limit_price_override=limit_price,
+            )
+        finally:
+            async with self._lock:
+                self._closing_position_ids.discard(position_id)
         return await self.snapshot()
 
     @staticmethod
@@ -1901,21 +2048,48 @@ class OptionsBotManager:
 
         order_ref = f"{OPT_ORDER_REF_PREFIX}{uuid4().hex[:20]}"
         session = self._session_factory()
+        broker_already_flat = False
         try:
             await session.connect()
             try:
-                status, fill_price = await session.place_options_order(
-                    symbol=position["symbol"],
-                    expiration=position["expiration"],
-                    legs=position["legs"],
-                    structure=position["structure"],
-                    open_or_close="CLOSE",
-                    contracts=int(position["contracts"]),
-                    limit_price=close_limit,
-                    order_ref=order_ref,
-                )
+                if hasattr(session, "option_positions"):
+                    broker_opts = await session.option_positions()
+                    pos_exp = str(position["expiration"]).replace("-", "")
+                    pos_leg_keys = {
+                        (
+                            position["symbol"],
+                            pos_exp,
+                            str(leg["right"]).upper(),
+                            _round_cent(Decimal(str(leg["strike"]))),
+                        )
+                        for leg in position.get("legs") or []
+                    }
+                    has_live_leg = any(
+                        (b["symbol"], b["expiration"], b["right"], b["strike"]) in pos_leg_keys
+                        and b["quantity"] != 0
+                        for b in broker_opts
+                    )
+                    if not has_live_leg:
+                        broker_already_flat = True
+                if not broker_already_flat:
+                    status, fill_price = await session.place_options_order(
+                        symbol=position["symbol"],
+                        expiration=position["expiration"],
+                        legs=position["legs"],
+                        structure=position["structure"],
+                        open_or_close="CLOSE",
+                        contracts=int(position["contracts"]),
+                        limit_price=close_limit,
+                        order_ref=order_ref,
+                    )
             finally:
-                await session.close()
+                try:
+                    await session.close()
+                except Exception as close_exc:
+                    logger.warning(
+                        "options_session_close_failed",
+                        extra={"error_type": type(close_exc).__name__},
+                    )
         except BrokerError as exc:
             async with self._lock:
                 self._state["last_error"] = str(exc)[:300]
@@ -1926,6 +2100,42 @@ class OptionsBotManager:
                 )
             await self._save(user_id, access_token)
             raise
+
+        if broker_already_flat:
+            mark_fallback = max(
+                Decimal("0.01"),
+                _round_cent(Decimal(str(position.get("mark_price", position["entry_price"])))),
+            )
+            closed_record = {
+                "position_id": position["position_id"],
+                "symbol": position["symbol"],
+                "strategy_label": position["strategy_label"],
+                "structure": position["structure"],
+                "expiration": position["expiration"],
+                "contracts": position["contracts"],
+                "entry_price": position["entry_price"],
+                "exit_price": str(mark_fallback),
+                "realized_pnl_usd": str(position.get("unrealized_pnl_usd", "0.00")),
+                "exit_reason": f"{reason} (Broker already flat)",
+                "opened_at": position["opened_at"],
+                "closed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            async with self._lock:
+                self._state["open_positions"] = [
+                    p
+                    for p in self._state["open_positions"]
+                    if p.get("position_id") != position["position_id"]
+                ]
+                self._state["closed_positions"].insert(0, closed_record)
+                del self._state["closed_positions"][MAX_CLOSED_OPTIONS_POSITIONS:]
+                self._state["last_error"] = None
+                self._audit_locked(
+                    f"Broker already flat on {position['symbol']}",
+                    f"Archived position without duplicate close ({reason}).",
+                    kind="warning",
+                )
+            await self._save(user_id, access_token)
+            return True
 
         if status != "Filled":
             async with self._lock:
@@ -2081,7 +2291,16 @@ class OptionsBotManager:
             ]
 
         for pos, reason in to_close:
-            await self._execute_close(user_id, access_token, pos, reason)
+            pid = pos["position_id"]
+            async with self._lock:
+                if pid in self._closing_position_ids:
+                    continue
+                self._closing_position_ids.add(pid)
+            try:
+                await self._execute_close(user_id, access_token, pos, reason)
+            finally:
+                async with self._lock:
+                    self._closing_position_ids.discard(pid)
 
         await self._save(user_id, access_token)
 
