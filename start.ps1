@@ -116,3 +116,32 @@ if (-not $frontendReady) {
 
 Start-Process $frontendUrl
 Write-Host "Frontend is ready; opened $frontendUrl in your default browser."
+
+$watcherCommand = @'
+$bPid = __BACKEND_PID__
+$fPid = __FRONTEND_PID__
+while ($true) {
+    $bAlive = $null -ne (Get-Process -Id $bPid -ErrorAction SilentlyContinue)
+    $fAlive = $null -ne (Get-Process -Id $fPid -ErrorAction SilentlyContinue)
+    if (-not $bAlive -and $fAlive) {
+        taskkill.exe /PID $fPid /T /F 2>$null | Out-Null
+        break
+    }
+    if (-not $fAlive -and $bAlive) {
+        taskkill.exe /PID $bPid /T /F 2>$null | Out-Null
+        break
+    }
+    if (-not $bAlive -and -not $fAlive) {
+        break
+    }
+    Start-Sleep -Milliseconds 500
+}
+'@.Replace('__BACKEND_PID__', [string]$backendWindow.Id).Replace('__FRONTEND_PID__', [string]$frontendWindow.Id)
+
+Start-Process -FilePath $terminal -WindowStyle Hidden -ArgumentList @(
+    '-NoProfile',
+    '-Command',
+    $watcherCommand
+) | Out-Null
+
+Write-Host 'Closing either the backend or frontend window will automatically close the other.'
