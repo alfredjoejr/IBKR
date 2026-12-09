@@ -1166,6 +1166,12 @@ class AuthSecurityTests(unittest.TestCase):
                 client.get("/api/bot/events"),
                 client.post("/api/bot/start", json={}),
                 client.post("/api/bot/stop"),
+                client.get("/api/options-bot/status"),
+                client.post("/api/options-bot/analyze", json={}),
+                client.post("/api/options-bot/approve", json={"proposal_id": "12345678"}),
+                client.post("/api/options-bot/dismiss"),
+                client.post("/api/options-bot/monitor/start"),
+                client.post("/api/options-bot/monitor/stop"),
             ]
         for res in checks:
             self.assertEqual(res.status_code, 401, f"Expected 401 for {res.request.url}")

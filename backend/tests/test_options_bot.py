@@ -1,0 +1,394 @@
+import asyncio
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from backend.app.bot_trading import BotSafetyError
+from backend.app.options_bot import (
+    IBKROptionsExecutionSession,
+    OptionsAnalyzeRequest,
+    OptionsBotManager,
+    build_option_candidates,
+)
+
+
+def _sample_chain() -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    calls = [
+        {"strike": Decimal("445.00"), "bid": Decimal("12.80"), "ask": Decimal("13.20"), "mid": Decimal("13.00"), "iv_pct": 24.0},
+        {"strike": Decimal("450.00"), "bid": Decimal("9.40"), "ask": Decimal("9.60"), "mid": Decimal("9.50"), "iv_pct": 23.5},
+        {"strike": Decimal("455.00"), "bid": Decimal("6.50"), "ask": Decimal("6.70"), "mid": Decimal("6.60"), "iv_pct": 23.0},
+        {"strike": Decimal("465.00"), "bid": Decimal("2.70"), "ask": Decimal("2.90"), "mid": Decimal("2.80"), "iv_pct": 22.0},
+        {"strike": Decimal("475.00"), "bid": Decimal("0.90"), "ask": Decimal("1.10"), "mid": Decimal("1.00"), "iv_pct": 21.5},
+    ]
+    puts = [
+        {"strike": Decimal("425.00"), "bid": Decimal("1.10"), "ask": Decimal("1.30"), "mid": Decimal("1.20"), "iv_pct": 25.0},
+        {"strike": Decimal("435.00"), "bid": Decimal("2.70"), "ask": Decimal("2.90"), "mid": Decimal("2.80"), "iv_pct": 24.5},
+        {"strike": Decimal("445.00"), "bid": Decimal("5.90"), "ask": Decimal("6.10"), "mid": Decimal("6.00"), "iv_pct": 24.0},
+        {"strike": Decimal("450.00"), "bid": Decimal("8.40"), "ask": Decimal("8.60"), "mid": Decimal("8.50"), "iv_pct": 23.8},
+    ]
+    return calls, puts
+
+
+def _future_exp(days: int = 28) -> str:
+    return (datetime.now(timezone.utc).date() + timedelta(days=days)).isoformat()
+
+
+def _make_store() -> SimpleNamespace:
+    saved: list[dict[str, object]] = []
+
+    async def save(_uid: str, _tok: str, snapshot: dict[str, object]) -> None:
+        saved.append(snapshot)
+
+    return SimpleNamespace(
+        save=AsyncMock(side_effect=save),
+        load=AsyncMock(return_value=None),
+        saved=saved,
+    )
+
+
+class OptionsCandidateBuilderTests(unittest.TestCase):
+    def test_builds_defined_risk_candidates_within_max_loss(self) -> None:
+        calls, puts = _sample_chain()
+        exp = _future_exp(28)
+        settings = OptionsAnalyzeRequest(
+            symbol="MSFT",
+            max_loss_usd=Decimal("900.00"),
+            allowed_strategies="all_defined_risk",
+        )
+        candidates, blackout = build_option_candidates(
+            symbol="MSFT",
+            spot_price=Decimal("450.00"),
+            expiration=exp,
+            dte=28,
+            calls=calls,
+            puts=puts,
+            settings=settings,
+        )
+        self.assertIsNone(blackout)
+        strategies = {c["strategy"] for c in candidates}
+        self.assertIn("bull_call_spread", strategies)
+        self.assertIn("bear_put_spread", strategies)
+        self.assertIn("bull_put_spread", strategies)
+        self.assertIn("bear_call_spread", strategies)
+        for cand in candidates:
+            self.assertLessEqual(Decimal(cand["max_loss_usd"]), Decimal("900.00"))
+            self.assertGreaterEqual(cand["contracts"], 1)
+
+    def test_earnings_blackout_blocks_expirations_spanning_earnings(self) -> None:
+        calls, puts = _sample_chain()
+        exp = _future_exp(28)
+        earnings_date = _future_exp(10)
+        settings = OptionsAnalyzeRequest(
+            symbol="MSFT",
+            max_loss_usd=Decimal("500.00"),
+            earnings_blackout=True,
+        )
+        candidates, blackout = build_option_candidates(
+            symbol="MSFT",
+            spot_price=Decimal("450.00"),
+            expiration=exp,
+            dte=28,
+            calls=calls,
+            puts=puts,
+            settings=settings,
+            days_to_earnings=10,
+            next_earnings_date=earnings_date,
+        )
+        self.assertEqual(candidates, [])
+        self.assertIsNotNone(blackout)
+        self.assertIn("blackout active", blackout or "")
+
+
+class OptionsBotManagerTests(unittest.TestCase):
+    def _mock_context(self, exp: str) -> dict[str, object]:
+        return {
+            "symbol": "MSFT",
+            "spot_price": "450.00",
+            "return_5d_pct": 1.8,
+            "return_20d_pct": 4.2,
+            "hv_20_pct": 21.0,
+            "atm_iv_pct": 23.5,
+            "expiration": exp,
+            "dte": 28,
+            "next_earnings_date": None,
+            "days_to_earnings": None,
+            "headlines": ["Microsoft cloud demand stays resilient."],
+            "analyst_summary": {"strong_buy": 10, "buy": 20, "hold": 2},
+            "candidates": [
+                {
+                    "candidate_id": "MSFT-BULL-CALL",
+                    "strategy": "bull_call_spread",
+                    "strategy_label": "Bull Call Debit Spread",
+                    "structure": "debit",
+                    "expiration": exp,
+                    "dte": 28,
+                    "legs": [
+                        {"side": "BUY", "right": "C", "strike": "450.00", "bid": "9.40", "ask": "9.60", "mid": "9.50", "iv_pct": 23.5},
+                        {"side": "SELL", "right": "C", "strike": "465.00", "bid": "2.70", "ask": "2.90", "mid": "2.80", "iv_pct": 22.0},
+                    ],
+                    "limit_price": "6.70",
+                    "contracts": 1,
+                    "max_loss_usd": "670.00",
+                    "max_profit_usd": "830.00",
+                    "breakeven_price": "456.70",
+                }
+            ],
+            "blackout_reason": None,
+        }
+
+    def test_analyze_downgrades_unknown_gemini_candidate_id_to_no_trade(self) -> None:
+        async def run() -> None:
+            exp = _future_exp(28)
+            context = self._mock_context(exp)
+            manager = OptionsBotManager(
+                context_collector=AsyncMock(return_value=context),
+                gemini_selector=AsyncMock(
+                    return_value={
+                        "decision": {
+                            "action": "propose_trade",
+                            "candidate_id": "HALLUCINATED-NAKED-CALL",
+                            "market_regime": "bullish",
+                            "confidence": 82,
+                            "thesis": "Looks bullish.",
+                            "key_risks": ["Volatility drop"],
+                            "earnings_warning": None,
+                        },
+                        "model": "gemini-test",
+                    }
+                ),
+                rth_checker=lambda: True,
+                state_store=_make_store(),
+            )
+            user = SimpleNamespace(id="u-1", access_token="tok-1")
+            snap = await manager.analyze(user, OptionsAnalyzeRequest(max_loss_usd=Decimal("700.00")))
+            self.assertEqual(snap["active_proposal"]["action"], "no_trade")
+            self.assertIsNone(snap["active_proposal"]["candidate"])
+            self.assertEqual(len(snap["audit_log"]), 1)
+
+        asyncio.run(run())
+
+    def test_approve_requires_rth_and_valid_expiry_and_records_position(self) -> None:
+        async def run() -> None:
+            exp = _future_exp(28)
+            context = self._mock_context(exp)
+            session = SimpleNamespace(
+                connect=AsyncMock(),
+                cancel_bot_orders=AsyncMock(),
+                place_options_order=AsyncMock(return_value=("Filled", Decimal("6.65"))),
+                close=AsyncMock(),
+            )
+            is_open = False
+            manager = OptionsBotManager(
+                context_collector=AsyncMock(return_value=context),
+                gemini_selector=AsyncMock(
+                    return_value={
+                        "decision": {
+                            "action": "propose_trade",
+                            "candidate_id": "MSFT-BULL-CALL",
+                            "market_regime": "bullish",
+                            "confidence": 78,
+                            "thesis": "Uptrend with moderate IV.",
+                            "key_risks": ["Pullback below 445"],
+                            "earnings_warning": None,
+                        },
+                        "model": "gemini-test",
+                    }
+                ),
+                rth_checker=lambda: is_open,
+                session_factory=lambda: session,
+                state_store=_make_store(),
+            )
+            user = SimpleNamespace(id="u-1", access_token="tok-1")
+            snap = await manager.analyze(user, OptionsAnalyzeRequest(max_loss_usd=Decimal("700.00")))
+            proposal_id = snap["active_proposal"]["proposal_id"]
+
+            with self.assertRaises(BotSafetyError):
+                await manager.approve_proposal(user, proposal_id)
+
+            is_open = True
+            after_approve = await manager.approve_proposal(user, proposal_id)
+            self.assertIsNone(after_approve["active_proposal"])
+            self.assertEqual(len(after_approve["open_positions"]), 1)
+            pos = after_approve["open_positions"][0]
+            self.assertEqual(pos["entry_price"], "6.65")
+            session.place_options_order.assert_awaited_once()
+
+            # Test expired proposal rejection
+            snap2 = await manager.analyze(user, OptionsAnalyzeRequest(max_loss_usd=Decimal("700.00")))
+            pid2 = snap2["active_proposal"]["proposal_id"]
+            manager._state["active_proposal"]["expires_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=1)
+            ).isoformat()
+            with self.assertRaises(BotSafetyError):
+                await manager.approve_proposal(user, pid2)
+
+        asyncio.run(run())
+
+    def test_evaluate_exits_triggers_tp_sl_and_dte_floor(self) -> None:
+        async def run() -> None:
+            exp_far = _future_exp(25)
+            exp_mid = _future_exp(20)
+            exp_near = _future_exp(2)
+            close_session = SimpleNamespace(
+                connect=AsyncMock(),
+                cancel_bot_orders=AsyncMock(),
+                place_options_order=AsyncMock(
+                    side_effect=[
+                        ("Filled", Decimal("9.60")),
+                        ("Filled", Decimal("2.40")),
+                        ("Filled", Decimal("1.90")),
+                    ]
+                ),
+                close=AsyncMock(),
+            )
+            marks_by_exp = {
+                exp_far: {"C:450.00": Decimal("13.00"), "C:465.00": Decimal("3.40")},
+                exp_mid: {"P:420.00": Decimal("2.40")},
+                exp_near: {"C:440.00": Decimal("2.00")},
+            }
+            manager = OptionsBotManager(
+                chain_mark_fetcher=lambda _sym, exp: marks_by_exp[exp],
+                rth_checker=lambda: True,
+                session_factory=lambda: close_session,
+                state_store=_make_store(),
+            )
+            manager._owner_id = "u-1"
+            manager._access_token = "tok-1"
+            manager._state["open_positions"] = [
+                {
+                    "position_id": "pos-tp",
+                    "opened_at": datetime.now(timezone.utc).isoformat(),
+                    "symbol": "MSFT",
+                    "strategy": "bull_call_spread",
+                    "strategy_label": "Bull Call Debit Spread",
+                    "structure": "debit",
+                    "expiration": exp_far,
+                    "dte": 25,
+                    "legs": [
+                        {"side": "BUY", "right": "C", "strike": "450.00"},
+                        {"side": "SELL", "right": "C", "strike": "465.00"},
+                    ],
+                    "contracts": 1,
+                    "entry_price": "6.50",
+                    "mark_price": "6.50",
+                    "max_loss_usd": "650.00",
+                    "max_profit_usd": "850.00",
+                    "unrealized_pnl_usd": "0.00",
+                    "pnl_pct": 0.0,
+                    "exit_rules": {"take_profit_pct": 40, "stop_loss_pct": 50, "min_dte_exit": 3},
+                    "order_ref": "GF-OPT-1",
+                },
+                {
+                    "position_id": "pos-sl",
+                    "opened_at": datetime.now(timezone.utc).isoformat(),
+                    "symbol": "NVDA",
+                    "strategy": "long_put",
+                    "strategy_label": "Long Put",
+                    "structure": "debit",
+                    "expiration": exp_mid,
+                    "dte": 20,
+                    "legs": [{"side": "BUY", "right": "P", "strike": "420.00"}],
+                    "contracts": 1,
+                    "entry_price": "5.00",
+                    "mark_price": "5.00",
+                    "max_loss_usd": "500.00",
+                    "max_profit_usd": "41500.00",
+                    "unrealized_pnl_usd": "0.00",
+                    "pnl_pct": 0.0,
+                    "exit_rules": {"take_profit_pct": 40, "stop_loss_pct": 50, "min_dte_exit": 3},
+                    "order_ref": "GF-OPT-3",
+                },
+                {
+                    "position_id": "pos-dte",
+                    "opened_at": datetime.now(timezone.utc).isoformat(),
+                    "symbol": "AAPL",
+                    "strategy": "long_call",
+                    "strategy_label": "Long Call",
+                    "structure": "debit",
+                    "expiration": exp_near,
+                    "dte": 2,
+                    "legs": [{"side": "BUY", "right": "C", "strike": "440.00"}],
+                    "contracts": 1,
+                    "entry_price": "2.50",
+                    "mark_price": "2.50",
+                    "max_loss_usd": "250.00",
+                    "max_profit_usd": "Unlimited",
+                    "unrealized_pnl_usd": "0.00",
+                    "pnl_pct": 0.0,
+                    "exit_rules": {"take_profit_pct": 40, "stop_loss_pct": 50, "min_dte_exit": 3},
+                    "order_ref": "GF-OPT-2",
+                },
+            ]
+
+            await manager.evaluate_exits_once()
+            snap = await manager.snapshot()
+            self.assertEqual(len(snap["open_positions"]), 0)
+            self.assertEqual(len(snap["closed_positions"]), 3)
+            reasons = {c["exit_reason"] for c in snap["closed_positions"]}
+            self.assertTrue(any("Take-profit hit" in r for r in reasons))
+            self.assertTrue(any("Stop-loss hit" in r for r in reasons))
+            self.assertTrue(any("DTE floor" in r for r in reasons))
+
+        asyncio.run(run())
+
+
+class IBKROptionsExecutionTests(unittest.TestCase):
+    def test_places_two_leg_vertical_spread_bag_and_single_leg_option(self) -> None:
+        async def run() -> None:
+            placed_orders: list[tuple[object, object]] = []
+            order_obj = SimpleNamespace(
+                clientId=39,
+                account=None,
+                orderRef="",
+                tif="",
+                outsideRth=True,
+            )
+            trade = SimpleNamespace(
+                orderStatus=SimpleNamespace(status="Filled", avgFillPrice=1.45)
+            )
+
+            class FakeIB:
+                async def qualifyContractsAsync(self, contract: object) -> list[object]:
+                    contract.conId = 1001 if getattr(contract, "strike", 0) == 450.0 else 1002
+                    return [contract]
+
+                def placeOrder(self, contract: object, placed_order: object) -> object:
+                    placed_orders.append((contract, placed_order))
+                    return trade
+
+                def isConnected(self) -> bool:
+                    return True
+
+            session = IBKROptionsExecutionSession(host="127.0.0.1", port=4002, client_id=39)
+            session.ib = FakeIB()
+            session.account = "DU123456"
+
+            with patch("ib_async.LimitOrder", return_value=order_obj) as limit_mock:
+                status, fill_price = await session.place_options_order(
+                    symbol="MSFT",
+                    expiration="2027-01-15",
+                    legs=[
+                        {"side": "SELL", "right": "P", "strike": "450.00"},
+                        {"side": "BUY", "right": "P", "strike": "440.00"},
+                    ],
+                    structure="credit",
+                    open_or_close="OPEN",
+                    contracts=1,
+                    limit_price=Decimal("1.40"),
+                    order_ref="GF-OPT-spread12345",
+                )
+
+            self.assertEqual(status, "Filled")
+            self.assertEqual(fill_price, Decimal("1.45"))
+            limit_mock.assert_called_once_with("SELL", 1, 1.4)
+            bag_contract = placed_orders[0][0]
+            self.assertEqual(len(bag_contract.comboLegs), 2)
+            # Credit spread normalized: SELL leg -> Bag BUY, BUY wing -> Bag SELL
+            self.assertEqual(bag_contract.comboLegs[0].action, "BUY")
+            self.assertEqual(bag_contract.comboLegs[1].action, "SELL")
+            self.assertEqual(order_obj.tif, "DAY")
+            self.assertFalse(order_obj.outsideRth)
+
+        asyncio.run(run())

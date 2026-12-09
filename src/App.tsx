@@ -16,12 +16,14 @@ import {
   RefreshCw,
   Search,
   Send,
+  Sparkles,
   Wallet,
 } from 'lucide-react'
 import './App.css'
 import BotTrading from './BotTrading'
 import LoginPage from './LoginPage'
 import MarketResearch from './MarketResearch'
+import OptionsBot from './OptionsBot'
 import Watchlist from './Watchlist'
 import { supabase } from './lib/supabase'
 import {
@@ -30,7 +32,7 @@ import {
   type DashboardData,
 } from './api'
 
-type View = 'overview' | 'holdings' | 'assistant' | 'research' | 'bot'
+type View = 'overview' | 'holdings' | 'assistant' | 'research' | 'bot' | 'options_bot'
 type AssistantTurn = { question: string; answer?: string }
 
 const preciseCurrency = new Intl.NumberFormat('en-US', {
@@ -159,6 +161,7 @@ function App() {
     { id: 'research', label: 'Market research', icon: BarChart3 },
     { id: 'assistant', label: 'AI assistant', icon: MessageSquareText },
     { id: 'bot', label: 'Paper bot', icon: Bot },
+    { id: 'options_bot', label: 'Options bot', icon: Sparkles },
   ]
 
   const title =
@@ -168,8 +171,10 @@ function App() {
         ? 'Holdings'
         : view === 'assistant'
           ? 'AI assistant'
-            : view === 'research'
-              ? 'Market research'
+          : view === 'research'
+            ? 'Market research'
+            : view === 'options_bot'
+              ? 'Options bot'
               : 'Paper bot'
 
   async function handleRegisterPasskey() {
@@ -320,7 +325,10 @@ function App() {
             </div>
           )}
 
-          {view !== 'assistant' && view !== 'overview' && view !== 'bot' && (
+          {view !== 'assistant' &&
+            view !== 'overview' &&
+            view !== 'bot' &&
+            view !== 'options_bot' && (
             <section className="page-heading">
               <h1>{title}</h1>
               {view === 'holdings' && (
@@ -350,6 +358,8 @@ function App() {
             <Watchlist />
           ) : view === 'bot' ? (
             <BotTrading />
+          ) : view === 'options_bot' ? (
+            <OptionsBot />
           ) : view === 'research' ? (
             <MarketResearch />
           ) : view === 'assistant' ? (

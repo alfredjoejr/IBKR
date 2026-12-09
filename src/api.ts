@@ -435,3 +435,168 @@ export function getResearch(question: string) {
     body: JSON.stringify({ question }),
   })
 }
+
+export type OptionsAnalyzeRequest = {
+  symbol: string
+  max_loss_usd: number
+  allowed_strategies: 'all_defined_risk' | 'spreads_only' | 'single_leg_only'
+  take_profit_pct: number
+  stop_loss_pct: number
+  min_dte_exit: number
+  earnings_blackout: boolean
+}
+
+export type OptionLeg = {
+  side: 'BUY' | 'SELL'
+  right: 'C' | 'P'
+  strike: string
+  bid: string
+  ask: string
+  mid: string
+  iv_pct: number
+}
+
+export type OptionsCandidate = {
+  candidate_id: string
+  strategy: string
+  strategy_label: string
+  structure: 'debit' | 'credit'
+  expiration: string
+  dte: number
+  legs: OptionLeg[]
+  limit_price: string
+  contracts: number
+  max_loss_usd: string
+  max_profit_usd: string
+  breakeven_price: string
+}
+
+export type OptionsProposal = {
+  proposal_id: string
+  created_at: string
+  expires_at: string
+  symbol: string
+  model: string
+  action: 'propose_trade' | 'no_trade'
+  market_regime: 'bullish' | 'bearish' | 'neutral_high_iv' | 'neutral_low_iv' | 'uncertain'
+  confidence: number
+  thesis: string
+  key_risks: string[]
+  earnings_warning: string | null
+  market_context: {
+    spot_price: string
+    return_5d_pct: number
+    return_20d_pct: number
+    hv_20_pct: number
+    atm_iv_pct: number
+    expiration: string
+    dte: number
+    next_earnings_date: string | null
+    days_to_earnings: number | null
+    candidate_count: number
+  }
+  candidate: OptionsCandidate | null
+  exit_rules: {
+    take_profit_pct: number
+    stop_loss_pct: number
+    min_dte_exit: number
+  }
+}
+
+export type OptionsPosition = {
+  position_id: string
+  opened_at: string
+  symbol: string
+  strategy: string
+  strategy_label: string
+  structure: 'debit' | 'credit'
+  expiration: string
+  dte: number
+  legs: OptionLeg[]
+  contracts: number
+  entry_price: string
+  mark_price: string
+  max_loss_usd: string
+  max_profit_usd: string
+  unrealized_pnl_usd: string
+  pnl_pct: number
+  exit_rules: {
+    take_profit_pct: number
+    stop_loss_pct: number
+    min_dte_exit: number
+  }
+  order_ref: string
+}
+
+export type OptionsClosedPosition = {
+  position_id: string
+  symbol: string
+  strategy_label: string
+  structure: 'debit' | 'credit'
+  expiration: string
+  contracts: number
+  entry_price: string
+  exit_price: string
+  realized_pnl_usd: string
+  exit_reason: string
+  opened_at: string
+  closed_at: string
+}
+
+export type OptionsAuditEntry = {
+  id: string
+  at: string
+  kind: string
+  event: string
+  detail: string
+}
+
+export type OptionsBotStatus = {
+  monitor_state: 'stopped' | 'running' | 'degraded'
+  market_hours_open: boolean | null
+  last_error: string | null
+  persistence_status: string
+  updated_at: string
+  last_monitor_at: string | null
+  active_proposal: OptionsProposal | null
+  open_positions: OptionsPosition[]
+  closed_positions: OptionsClosedPosition[]
+  audit_log: OptionsAuditEntry[]
+}
+
+export function getOptionsBotStatus() {
+  return request<OptionsBotStatus>('/api/options-bot/status')
+}
+
+export function analyzeOptionsWithGemini(payload: OptionsAnalyzeRequest) {
+  return request<OptionsBotStatus>('/api/options-bot/analyze', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function approveOptionsProposal(proposalId: string) {
+  return request<OptionsBotStatus>('/api/options-bot/approve', {
+    method: 'POST',
+    body: JSON.stringify({ proposal_id: proposalId }),
+  })
+}
+
+export function dismissOptionsProposal() {
+  return request<OptionsBotStatus>('/api/options-bot/dismiss', { method: 'POST' })
+}
+
+export function startOptionsMonitor() {
+  return request<OptionsBotStatus>('/api/options-bot/monitor/start', { method: 'POST' })
+}
+
+export function stopOptionsMonitor() {
+  return request<OptionsBotStatus>('/api/options-bot/monitor/stop', { method: 'POST' })
+}
+
+export function closeOptionsPosition(positionId: string) {
+  return request<OptionsBotStatus>(
+    `/api/options-bot/positions/${encodeURIComponent(positionId)}/close`,
+    { method: 'POST' },
+  )
+}

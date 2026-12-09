@@ -27,6 +27,11 @@ from .bot_trading import (
     bot_manager,
     preview_auto_grid,
 )
+from .options_bot import (
+    OptionsAnalyzeRequest,
+    OptionsApproveRequest,
+    options_bot_manager,
+)
 from .providers import BrokerError, IBKRPaperBroker, fetch_finnhub_quote
 from .research import MAX_SYMBOLS, FinnhubResearchProvider, ResearchProviderError, run_research
 from .supabase_store import get_user_watchlist_symbols, save_user_watchlist_symbols
@@ -218,6 +223,7 @@ async def lifespan(_: FastAPI):
         yield
     finally:
         await bot_manager.shutdown()
+        await options_bot_manager.shutdown()
 
 
 _fastapi_kwargs: dict[str, Any] = {
@@ -338,6 +344,80 @@ async def paper_bot_events(
             "X-Accel-Buffering": "no",
             "Connection": "keep-alive",
         },
+    )
+
+
+async def _run_options_bot_action(coro: Any) -> dict[str, Any]:
+    try:
+        return await coro
+    except BotOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except BotSafetyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except BotStoreError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except BrokerError as exc:
+        status_code = 503 if "GOOGLE_API_KEY" in str(exc) else 502
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    except APIError as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini API error: {exc}") from exc
+
+
+@app.get("/api/options-bot/status")
+async def options_bot_status(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    return await _run_options_bot_action(options_bot_manager.status_for(user))
+
+
+@app.post("/api/options-bot/analyze")
+async def options_bot_analyze(
+    payload: OptionsAnalyzeRequest,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    return await _run_options_bot_action(options_bot_manager.analyze(user, payload))
+
+
+@app.post("/api/options-bot/approve")
+async def options_bot_approve(
+    payload: OptionsApproveRequest,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    return await _run_options_bot_action(
+        options_bot_manager.approve_proposal(user, payload.proposal_id)
+    )
+
+
+@app.post("/api/options-bot/dismiss")
+async def options_bot_dismiss(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    return await _run_options_bot_action(options_bot_manager.dismiss_proposal(user))
+
+
+@app.post("/api/options-bot/monitor/start")
+async def options_bot_monitor_start(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    return await _run_options_bot_action(options_bot_manager.start_monitor(user))
+
+
+@app.post("/api/options-bot/monitor/stop")
+async def options_bot_monitor_stop(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    return await _run_options_bot_action(options_bot_manager.stop_monitor(user))
+
+
+@app.post("/api/options-bot/positions/{position_id}/close")
+async def options_bot_close_position(
+    position_id: str,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    return await _run_options_bot_action(
+        options_bot_manager.close_position(user, position_id)
     )
 
 
