@@ -10,6 +10,7 @@ from backend.app.options_bot import (
     IBKROptionsExecutionSession,
     OptionsAnalyzeRequest,
     OptionsBotManager,
+    _run_gemini_selection_sync,
     build_option_candidates,
 )
 
@@ -99,6 +100,44 @@ class OptionsCandidateBuilderTests(unittest.TestCase):
         self.assertEqual(candidates, [])
         self.assertIsNotNone(blackout)
         self.assertIn("blackout active", blackout or "")
+
+    def test_tight_budget_selects_narrow_spreads_and_affordable_otm_single_legs(self) -> None:
+        exp = _future_exp(30)
+        calls = [
+            {"strike": Decimal("460.00"), "bid": Decimal("8.80"), "ask": Decimal("9.00"), "mid": Decimal("8.90"), "iv_pct": 24.0},
+            {"strike": Decimal("462.50"), "bid": Decimal("7.40"), "ask": Decimal("7.60"), "mid": Decimal("7.50"), "iv_pct": 23.8},
+            {"strike": Decimal("475.00"), "bid": Decimal("2.40"), "ask": Decimal("2.60"), "mid": Decimal("2.50"), "iv_pct": 22.0},
+            {"strike": Decimal("480.00"), "bid": Decimal("1.45"), "ask": Decimal("1.55"), "mid": Decimal("1.50"), "iv_pct": 21.5},
+        ]
+        puts = [
+            {"strike": Decimal("435.00"), "bid": Decimal("1.45"), "ask": Decimal("1.55"), "mid": Decimal("1.50"), "iv_pct": 25.0},
+            {"strike": Decimal("440.00"), "bid": Decimal("2.30"), "ask": Decimal("2.40"), "mid": Decimal("2.35"), "iv_pct": 24.5},
+            {"strike": Decimal("455.00"), "bid": Decimal("6.90"), "ask": Decimal("7.10"), "mid": Decimal("7.00"), "iv_pct": 24.0},
+            {"strike": Decimal("457.50"), "bid": Decimal("8.25"), "ask": Decimal("8.45"), "mid": Decimal("8.35"), "iv_pct": 23.8},
+        ]
+        settings = OptionsAnalyzeRequest(
+            symbol="MSFT",
+            max_loss_usd=Decimal("200.00"),
+            allowed_strategies="all_defined_risk",
+        )
+        candidates, blackout = build_option_candidates(
+            symbol="MSFT",
+            spot_price=Decimal("459.01"),
+            expiration=exp,
+            dte=30,
+            calls=calls,
+            puts=puts,
+            settings=settings,
+        )
+        self.assertIsNone(blackout)
+        strategies = {c["strategy"] for c in candidates}
+        self.assertIn("bull_call_spread", strategies)
+        self.assertIn("bear_put_spread", strategies)
+        self.assertIn("long_call", strategies)
+        self.assertIn("long_put", strategies)
+        for cand in candidates:
+            self.assertLessEqual(Decimal(cand["max_loss_usd"]), Decimal("200.00"))
+            self.assertGreaterEqual(cand["contracts"], 1)
 
 
 class OptionsBotManagerTests(unittest.TestCase):
@@ -332,6 +371,52 @@ class OptionsBotManagerTests(unittest.TestCase):
             self.assertTrue(any("DTE floor" in r for r in reasons))
 
         asyncio.run(run())
+
+    def test_gemini_selection_falls_back_to_fast_model_on_truncated_json(self) -> None:
+        calls_seen: list[str] = []
+
+        class FakeModels:
+            def generate_content(self, *, model: str, **_kwargs: object) -> SimpleNamespace:
+                calls_seen.append(model)
+                if model == "gemini-deep-test":
+                    return SimpleNamespace(parsed=None, text='{"action":"propose_trade"')
+                return SimpleNamespace(
+                    parsed=None,
+                    text=(
+                        '{"action":"propose_trade","candidate_id":"MSFT-BULL-CALL",'
+                        '"market_regime":"bullish","confidence":76,'
+                        '"thesis":"Constructive momentum.","key_risks":["Macro pullback"],'
+                        '"earnings_warning":null}'
+                    ),
+                )
+
+        class FakeClient:
+            def __init__(self, api_key: str) -> None:
+                self.models = FakeModels()
+
+            def __enter__(self) -> "FakeClient":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        ctx = self._mock_context(_future_exp(28))
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "GEMINI_MODEL_DEEP": "gemini-deep-test",
+                    "GEMINI_MODEL_FAST": "gemini-fast-test",
+                },
+            ),
+            patch("backend.app.options_bot.genai.Client", FakeClient),
+        ):
+            decision, used_model = _run_gemini_selection_sync("fake-key", ctx)
+
+        self.assertEqual(calls_seen, ["gemini-deep-test", "gemini-fast-test"])
+        self.assertEqual(used_model, "gemini-fast-test")
+        self.assertEqual(decision.action, "propose_trade")
+        self.assertEqual(decision.candidate_id, "MSFT-BULL-CALL")
 
 
 class IBKROptionsExecutionTests(unittest.TestCase):
