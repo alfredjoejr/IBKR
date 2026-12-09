@@ -465,6 +465,8 @@ export type OptionsCandidate = {
   dte: number
   legs: OptionLeg[]
   limit_price: string
+  mid_price?: string
+  natural_price?: string
   contracts: number
   max_loss_usd: string
   max_profit_usd: string
@@ -496,6 +498,7 @@ export type OptionsProposal = {
     candidate_count: number
   }
   candidate: OptionsCandidate | null
+  max_loss_budget_usd?: string
   exit_rules: {
     take_profit_pct: number
     stop_loss_pct: number
@@ -575,10 +578,13 @@ export function analyzeOptionsWithGemini(payload: OptionsAnalyzeRequest) {
   })
 }
 
-export function approveOptionsProposal(proposalId: string) {
+export function approveOptionsProposal(proposalId: string, limitPrice?: number) {
   return request<OptionsBotStatus>('/api/options-bot/approve', {
     method: 'POST',
-    body: JSON.stringify({ proposal_id: proposalId }),
+    body: JSON.stringify({
+      proposal_id: proposalId,
+      ...(limitPrice !== undefined ? { limit_price: limitPrice } : {}),
+    }),
   })
 }
 

@@ -21,7 +21,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from .auth import AuthenticatedUser
 from .bot_trading import (
     ORDER_CANCEL_TIMEOUT_SECONDS,
-    ORDER_FILL_TIMEOUT_SECONDS,
     PAPER_PORTS,
     STOP_TIMEOUT_SECONDS,
     BotOwnershipError,
@@ -39,6 +38,7 @@ logger = logging.getLogger(__name__)
 OPT_ORDER_REF_PREFIX = "GF-OPT-"
 OPT_PROPOSAL_TTL_SECONDS = 900
 OPTIONS_MONITOR_INTERVAL_SECONDS = 60
+OPTIONS_ORDER_FILL_TIMEOUT_SECONDS = 45
 MAX_OPEN_OPTIONS_POSITIONS = 2
 MAX_CLOSED_OPTIONS_POSITIONS = 25
 MAX_OPTIONS_AUDIT_ITEMS = 80
@@ -78,6 +78,18 @@ class OptionsApproveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     proposal_id: str = Field(min_length=8, max_length=64)
+    limit_price: Decimal | None = Field(
+        default=None,
+        ge=Decimal("0.05"),
+        le=Decimal("500.00"),
+    )
+
+    @field_validator("limit_price")
+    @classmethod
+    def limit_price_cent_precision(cls, value: Decimal | None) -> Decimal | None:
+        if value is None:
+            return None
+        return _validate_cent_decimal(value, "Options limit price")
 
 
 class GeminiOptionsDecision(BaseModel):
@@ -209,6 +221,82 @@ def _make_leg_dict(side: Literal["BUY", "SELL"], right: Literal["C", "P"], c: di
     }
 
 
+def _compute_natural_open_price(
+    legs: list[dict[str, Any]], structure: Literal["debit", "credit"]
+) -> Decimal:
+    """Compute marketable natural quote price from leg bid/ask values."""
+    if structure == "debit":
+        raw = sum(
+            (Decimal(str(leg["ask"])) if leg["side"] == "BUY" else -Decimal(str(leg["bid"])))
+            for leg in legs
+        )
+    else:
+        raw = sum(
+            (Decimal(str(leg["bid"])) if leg["side"] == "SELL" else -Decimal(str(leg["ask"])))
+            for leg in legs
+        )
+    if len(legs) == 2:
+        width = abs(Decimal(str(legs[1]["strike"])) - Decimal(str(legs[0]["strike"])))
+        return min(width - Decimal("0.05"), max(Decimal("0.05"), _round_cent(raw)))
+    return max(Decimal("0.05"), _round_cent(raw))
+
+
+def _evaluate_candidate_economics(
+    *,
+    legs: list[dict[str, Any]],
+    structure: Literal["debit", "credit"],
+    contracts: int,
+    limit_price: Decimal,
+) -> tuple[Decimal, str, Decimal]:
+    """Return (total_max_loss_usd, total_max_profit_str, breakeven_price) for a limit price."""
+    clean_limit = _round_cent(limit_price)
+    if clean_limit < Decimal("0.05"):
+        raise BotSafetyError("Options limit price must be at least $0.05.")
+
+    if len(legs) == 1:
+        strike = Decimal(str(legs[0]["strike"]))
+        max_loss_per_ct = clean_limit * Decimal("100")
+        if legs[0]["right"] == "C":
+            max_profit_str = "Unlimited"
+            breakeven = strike + clean_limit
+        else:
+            max_profit_str = str(
+                _round_cent(max(Decimal("0"), strike - clean_limit) * Decimal("100") * contracts)
+            )
+            breakeven = strike - clean_limit
+    elif len(legs) == 2:
+        width = abs(Decimal(str(legs[1]["strike"])) - Decimal(str(legs[0]["strike"])))
+        if clean_limit >= width:
+            raise BotSafetyError(
+                f"Spread limit price (${clean_limit}) must be strictly less than strike width (${_round_cent(width)})."
+            )
+        if structure == "debit":
+            long_leg = next(leg for leg in legs if leg["side"] == "BUY")
+            long_strike = Decimal(str(long_leg["strike"]))
+            max_loss_per_ct = clean_limit * Decimal("100")
+            max_profit_str = str(_round_cent((width - clean_limit) * Decimal("100") * contracts))
+            breakeven = (
+                long_strike + clean_limit
+                if long_leg["right"] == "C"
+                else long_strike - clean_limit
+            )
+        else:
+            short_leg = next(leg for leg in legs if leg["side"] == "SELL")
+            short_strike = Decimal(str(short_leg["strike"]))
+            max_loss_per_ct = (width - clean_limit) * Decimal("100")
+            max_profit_str = str(_round_cent(clean_limit * Decimal("100") * contracts))
+            breakeven = (
+                short_strike + clean_limit
+                if short_leg["right"] == "C"
+                else short_strike - clean_limit
+            )
+    else:
+        raise BotSafetyError("Only 1-leg or 2-leg defined-risk option structures are allowed.")
+
+    total_max_loss = _round_cent(max_loss_per_ct * contracts)
+    return total_max_loss, max_profit_str, _round_cent(breakeven)
+
+
 def _finalize_candidate(
     *,
     candidate_id: str,
@@ -238,6 +326,7 @@ def _finalize_candidate(
         if max_profit_per_contract is None
         else str(_round_cent(max_profit_per_contract * contracts))
     )
+    natural_price = _compute_natural_open_price(legs, structure)
     return {
         "candidate_id": candidate_id,
         "strategy": strategy,
@@ -247,6 +336,8 @@ def _finalize_candidate(
         "dte": dte,
         "legs": legs,
         "limit_price": str(limit_clean),
+        "mid_price": str(limit_clean),
+        "natural_price": str(natural_price),
         "contracts": contracts,
         "max_loss_usd": str(total_max_loss),
         "max_profit_usd": max_profit_str,
@@ -1035,7 +1126,9 @@ class IBKROptionsExecutionSession:
             ) from exc
 
         try:
-            status = await self._wait_for_terminal(trade, timeout=ORDER_FILL_TIMEOUT_SECONDS)
+            status = await self._wait_for_terminal(
+                trade, timeout=OPTIONS_ORDER_FILL_TIMEOUT_SECONDS
+            )
             if status == "Filled":
                 self._record_avg_fill_price(trade)
             return status, self.last_fill_price or clean_limit
@@ -1392,6 +1485,7 @@ class OptionsBotManager:
                 "candidate_count": len(context["candidates"]),
             },
             "candidate": chosen_candidate,
+            "max_loss_budget_usd": str(_round_cent(req.max_loss_usd)),
             "exit_rules": {
                 "take_profit_pct": req.take_profit_pct,
                 "stop_loss_pct": req.stop_loss_pct,
@@ -1429,7 +1523,11 @@ class OptionsBotManager:
         return await self.snapshot()
 
     async def approve_proposal(
-        self, user: AuthenticatedUser, proposal_id: str
+        self,
+        user: AuthenticatedUser,
+        proposal_id: str,
+        *,
+        limit_price: Decimal | None = None,
     ) -> dict[str, Any]:
         await self._ensure_loaded(user)
         if not self._rth_checker():
@@ -1455,27 +1553,68 @@ class OptionsBotManager:
             )
 
         candidate = proposal["candidate"]
+        contracts = int(candidate["contracts"])
+        effective_limit = (
+            _round_cent(limit_price)
+            if limit_price is not None
+            else _round_cent(Decimal(str(candidate["limit_price"])))
+        )
+        total_max_loss, total_max_profit_str, _ = _evaluate_candidate_economics(
+            legs=candidate["legs"],
+            structure=candidate["structure"],
+            contracts=contracts,
+            limit_price=effective_limit,
+        )
+        budget_cap = Decimal(
+            str(proposal.get("max_loss_budget_usd") or candidate["max_loss_usd"])
+        )
+        if total_max_loss > budget_cap:
+            raise BotSafetyError(
+                f"Limit price ${effective_limit} increases max loss to ${total_max_loss}, exceeding the ${budget_cap} max-loss cap."
+            )
+
         order_ref = f"{OPT_ORDER_REF_PREFIX}{uuid4().hex[:20]}"
         session = self._session_factory()
-        await session.connect()
         try:
-            await session.cancel_bot_orders()
-            status, fill_price = await session.place_options_order(
-                symbol=proposal["symbol"],
-                expiration=candidate["expiration"],
-                legs=candidate["legs"],
-                structure=candidate["structure"],
-                open_or_close="OPEN",
-                contracts=int(candidate["contracts"]),
-                limit_price=Decimal(str(candidate["limit_price"])),
-                order_ref=order_ref,
-            )
-        finally:
-            await session.close()
+            await session.connect()
+            try:
+                await session.cancel_bot_orders()
+                status, fill_price = await session.place_options_order(
+                    symbol=proposal["symbol"],
+                    expiration=candidate["expiration"],
+                    legs=candidate["legs"],
+                    structure=candidate["structure"],
+                    open_or_close="OPEN",
+                    contracts=contracts,
+                    limit_price=effective_limit,
+                    order_ref=order_ref,
+                )
+            finally:
+                await session.close()
+        except BrokerError as exc:
+            async with self._lock:
+                self._state["last_error"] = str(exc)[:300]
+                self._audit_locked(
+                    f"Order not filled on {proposal['symbol']}",
+                    f"{exc} (limit ${effective_limit}; proposal kept active to adjust limit).",
+                    kind="warning",
+                )
+            await self._save(user.id, user.access_token)
+            raise
 
         async with self._lock:
             if status == "Filled":
                 now_iso = datetime.now(timezone.utc).isoformat()
+                filled_price = _round_cent(fill_price)
+                try:
+                    filled_max_loss, filled_max_profit_str, _ = _evaluate_candidate_economics(
+                        legs=candidate["legs"],
+                        structure=candidate["structure"],
+                        contracts=contracts,
+                        limit_price=filled_price,
+                    )
+                except BotSafetyError:
+                    filled_max_loss, filled_max_profit_str = total_max_loss, total_max_profit_str
                 position = {
                     "position_id": uuid4().hex[:14],
                     "opened_at": now_iso,
@@ -1486,11 +1625,11 @@ class OptionsBotManager:
                     "expiration": candidate["expiration"],
                     "dte": _compute_dte(candidate["expiration"]),
                     "legs": candidate["legs"],
-                    "contracts": int(candidate["contracts"]),
-                    "entry_price": str(_round_cent(fill_price)),
-                    "mark_price": str(_round_cent(fill_price)),
-                    "max_loss_usd": candidate["max_loss_usd"],
-                    "max_profit_usd": candidate["max_profit_usd"],
+                    "contracts": contracts,
+                    "entry_price": str(filled_price),
+                    "mark_price": str(filled_price),
+                    "max_loss_usd": str(filled_max_loss),
+                    "max_profit_usd": filled_max_profit_str,
                     "unrealized_pnl_usd": "0.00",
                     "pnl_pct": 0.0,
                     "exit_rules": proposal["exit_rules"],
@@ -1501,7 +1640,7 @@ class OptionsBotManager:
                 self._state["last_error"] = None
                 self._audit_locked(
                     f"Opened {proposal['symbol']} {candidate['strategy_label']}",
-                    f"Filled {candidate['contracts']}x @ ${fill_price} ({candidate['expiration']}).",
+                    f"Filled {contracts}x @ ${filled_price} ({candidate['expiration']}).",
                     kind="order",
                 )
             else:
@@ -1537,6 +1676,25 @@ class OptionsBotManager:
         await self._execute_close(user.id, user.access_token, target_copy, reason)
         return await self.snapshot()
 
+    @staticmethod
+    def _marketable_close_limit(position: dict[str, Any], mark_price: Decimal) -> Decimal:
+        """Apply a conservative paper-fill buffer around mark price for closing orders."""
+        if position["structure"] == "debit":
+            concession = (
+                max(Decimal("0.02"), _round_cent(mark_price * Decimal("0.05")))
+                if mark_price > Decimal("0.05")
+                else Decimal("0.00")
+            )
+            return max(Decimal("0.01"), _round_cent(mark_price - concession))
+
+        concession = max(Decimal("0.02"), _round_cent(mark_price * Decimal("0.05")))
+        target = _round_cent(mark_price + concession)
+        legs = position.get("legs") or []
+        if len(legs) == 2:
+            width = abs(Decimal(str(legs[1]["strike"])) - Decimal(str(legs[0]["strike"])))
+            target = min(max(Decimal("0.01"), _round_cent(width - Decimal("0.01"))), target)
+        return max(Decimal("0.01"), target)
+
     async def _execute_close(
         self,
         user_id: str,
@@ -1545,22 +1703,34 @@ class OptionsBotManager:
         reason: str,
     ) -> bool:
         mark_price = max(Decimal("0.01"), Decimal(str(position.get("mark_price", position["entry_price"]))))
+        close_limit = self._marketable_close_limit(position, mark_price)
         order_ref = f"{OPT_ORDER_REF_PREFIX}{uuid4().hex[:20]}"
         session = self._session_factory()
-        await session.connect()
         try:
-            status, fill_price = await session.place_options_order(
-                symbol=position["symbol"],
-                expiration=position["expiration"],
-                legs=position["legs"],
-                structure=position["structure"],
-                open_or_close="CLOSE",
-                contracts=int(position["contracts"]),
-                limit_price=mark_price,
-                order_ref=order_ref,
-            )
-        finally:
-            await session.close()
+            await session.connect()
+            try:
+                status, fill_price = await session.place_options_order(
+                    symbol=position["symbol"],
+                    expiration=position["expiration"],
+                    legs=position["legs"],
+                    structure=position["structure"],
+                    open_or_close="CLOSE",
+                    contracts=int(position["contracts"]),
+                    limit_price=close_limit,
+                    order_ref=order_ref,
+                )
+            finally:
+                await session.close()
+        except BrokerError as exc:
+            async with self._lock:
+                self._state["last_error"] = str(exc)[:300]
+                self._audit_locked(
+                    f"Close timeout / error on {position['symbol']}",
+                    f"{exc} ({reason})",
+                    kind="warning",
+                )
+            await self._save(user_id, access_token)
+            raise
 
         if status != "Filled":
             async with self._lock:

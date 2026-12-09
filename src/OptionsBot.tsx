@@ -22,6 +22,7 @@ import {
   stopOptionsMonitor,
   type OptionsAnalyzeRequest,
   type OptionsBotStatus,
+  type OptionsCandidate,
 } from './api'
 import './OptionsBot.css'
 
@@ -45,11 +46,92 @@ const regimeLabels: Record<string, string> = {
   uncertain: 'Uncertain',
 }
 
+type LimitPreview = {
+  valid: boolean
+  error: string | null
+  maxLossUsd: string
+  maxProfitUsd: string
+  breakeven: string
+}
+
+function previewCandidateEconomics(
+  candidate: OptionsCandidate,
+  rawLimit: string,
+  budgetCap: number,
+): LimitPreview {
+  const parsed = Number(rawLimit)
+  const fallback: LimitPreview = {
+    valid: false,
+    error: 'Enter a limit price of at least $0.05.',
+    maxLossUsd: candidate.max_loss_usd,
+    maxProfitUsd: candidate.max_profit_usd,
+    breakeven: candidate.breakeven_price,
+  }
+  if (!Number.isFinite(parsed) || parsed < 0.05) {
+    return fallback
+  }
+
+  const clean = Math.round(parsed * 100) / 100
+  const contracts = candidate.contracts
+  const legs = candidate.legs
+
+  let maxLoss = 0
+  let maxProfit = candidate.max_profit_usd
+  let breakeven = 0
+
+  if (legs.length === 1) {
+    const leg = legs[0]
+    const strike = Number(leg.strike)
+    maxLoss = clean * 100 * contracts
+    if (leg.right === 'C') {
+      maxProfit = 'Unlimited'
+      breakeven = strike + clean
+    } else {
+      maxProfit = Math.max(0, (strike - clean) * 100 * contracts).toFixed(2)
+      breakeven = strike - clean
+    }
+  } else {
+    const width = Math.abs(Number(legs[1].strike) - Number(legs[0].strike))
+    if (clean >= width) {
+      return {
+        ...fallback,
+        error: `Spread limit ($${clean.toFixed(2)}) must stay strictly below $${width.toFixed(2)} strike width.`,
+      }
+    }
+    if (candidate.structure === 'debit') {
+      const longLeg = legs.find((l) => l.side === 'BUY') ?? legs[0]
+      const longStrike = Number(longLeg.strike)
+      maxLoss = clean * 100 * contracts
+      maxProfit = ((width - clean) * 100 * contracts).toFixed(2)
+      breakeven = longLeg.right === 'C' ? longStrike + clean : longStrike - clean
+    } else {
+      const shortLeg = legs.find((l) => l.side === 'SELL') ?? legs[0]
+      const shortStrike = Number(shortLeg.strike)
+      maxLoss = (width - clean) * 100 * contracts
+      maxProfit = (clean * 100 * contracts).toFixed(2)
+      breakeven = shortLeg.right === 'C' ? shortStrike + clean : shortStrike - clean
+    }
+  }
+
+  const maxLossRounded = Math.round(maxLoss * 100) / 100
+  const exceedsCap = maxLossRounded > budgetCap
+  return {
+    valid: !exceedsCap,
+    error: exceedsCap
+      ? `Max loss $${maxLossRounded.toFixed(2)} exceeds $${budgetCap.toFixed(2)} budget cap.`
+      : null,
+    maxLossUsd: maxLossRounded.toFixed(2),
+    maxProfitUsd: maxProfit,
+    breakeven: breakeven.toFixed(2),
+  }
+}
+
 function OptionsBot() {
   const [tab, setTab] = useState<OptionsTab>('analyze')
   const [form, setForm] = useState<OptionsAnalyzeRequest>(initialForm)
   const [watchlistChips, setWatchlistChips] = useState<string[]>(['MSFT', 'AAPL', 'NVDA', 'AMD'])
   const [status, setStatus] = useState<OptionsBotStatus | null>(null)
+  const [limitDraft, setLimitDraft] = useState<{ proposalId: string; value: string } | null>(null)
   const [analyzing, setAnalyzing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -108,17 +190,22 @@ function OptionsBot() {
     }
   }
 
-  async function handleApprove(proposalId: string) {
+  async function handleApprove(proposalId: string, limitOverride?: number) {
     setBusy(true)
     setError('')
     try {
-      const next = await approveOptionsProposal(proposalId)
+      const next = await approveOptionsProposal(proposalId, limitOverride)
       setStatus(next)
       if (next.open_positions.length > 0) {
         setTab('positions')
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to execute paper options order.')
+      void getOptionsBotStatus()
+        .then(setStatus)
+        .catch(() => {
+          // Keep visible error banner if refresh fails.
+        })
     } finally {
       setBusy(false)
     }
@@ -465,74 +552,176 @@ function OptionsBot() {
                   </ul>
                 )}
 
-                {proposal.candidate && (
-                  <div className="opt-candidate-box">
-                    <div className="opt-candidate-header">
-                      <strong>{proposal.candidate.strategy_label}</strong>
-                      <span>
-                        {proposal.candidate.contracts}x ·{' '}
-                        {proposal.candidate.structure === 'credit' ? 'Net Credit' : 'Net Debit'} $
-                        {proposal.candidate.limit_price}
-                      </span>
-                    </div>
+                {proposal.candidate && (() => {
+                  const cand = proposal.candidate
+                  const budgetCap = Number(
+                    proposal.max_loss_budget_usd ?? cand.max_loss_usd,
+                  )
+                  const midPrice = cand.mid_price ?? cand.limit_price
+                  const naturalPrice = cand.natural_price ?? cand.limit_price
+                  const naturalPreview = previewCandidateEconomics(
+                    cand,
+                    naturalPrice,
+                    budgetCap,
+                  )
+                  const defaultLimit = naturalPreview.valid
+                    ? naturalPrice
+                    : cand.limit_price
+                  const customLimit =
+                    limitDraft?.proposalId === proposal.proposal_id
+                      ? limitDraft.value
+                      : defaultLimit
+                  const setCustomLimit = (value: string) =>
+                    setLimitDraft({ proposalId: proposal.proposal_id, value })
+                  const naturalNum = Number(naturalPrice)
+                  const width =
+                    cand.legs.length === 2
+                      ? Math.abs(Number(cand.legs[1].strike) - Number(cand.legs[0].strike))
+                      : null
+                  const rawBuffer =
+                    cand.structure === 'credit'
+                      ? Math.max(0.05, naturalNum - 0.05)
+                      : width !== null
+                        ? Math.min(width - 0.05, naturalNum + 0.05)
+                        : naturalNum + 0.05
+                  const bufferPrice = (Math.round(rawBuffer * 100) / 100).toFixed(2)
+                  const bufferAllowed = previewCandidateEconomics(
+                    cand,
+                    bufferPrice,
+                    budgetCap,
+                  ).valid
+                  const activeLimitStr = customLimit || naturalPrice
+                  const preview = previewCandidateEconomics(
+                    cand,
+                    activeLimitStr,
+                    budgetCap,
+                  )
+                  const parsedLimit = Math.round(Number(activeLimitStr) * 100) / 100
 
-                    <div className="opt-legs">
-                      {proposal.candidate.legs.map((leg, i) => (
-                        <div key={i} className="opt-leg-row">
-                          <span className={`leg-side side-${leg.side.toLowerCase()}`}>
-                            {leg.side}
-                          </span>
-                          <strong>
-                            {proposal.symbol} ${leg.strike} {leg.right === 'C' ? 'Call' : 'Put'}
-                          </strong>
-                          <span>Mid ${leg.mid} (IV {leg.iv_pct}%)</span>
+                  return (
+                    <div className="opt-candidate-box">
+                      <div className="opt-candidate-header">
+                        <strong>{cand.strategy_label}</strong>
+                        <span>
+                          {cand.contracts}x ·{' '}
+                          {cand.structure === 'credit' ? 'Net Credit' : 'Net Debit'} $
+                          {Number.isFinite(parsedLimit) && parsedLimit >= 0.05
+                            ? parsedLimit.toFixed(2)
+                            : cand.limit_price}
+                        </span>
+                      </div>
+
+                      <div className="opt-legs">
+                        {cand.legs.map((leg, i) => (
+                          <div key={i} className="opt-leg-row">
+                            <span className={`leg-side side-${leg.side.toLowerCase()}`}>
+                              {leg.side}
+                            </span>
+                            <strong>
+                              {proposal.symbol} ${leg.strike} {leg.right === 'C' ? 'Call' : 'Put'}
+                            </strong>
+                            <span>
+                              Bid ${leg.bid} · Ask ${leg.ask} · Mid ${leg.mid} (IV {leg.iv_pct}%)
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="opt-limit-editor">
+                        <div className="opt-limit-row">
+                          <label htmlFor="opt-limit-input">Order limit price (USD)</label>
+                          <input
+                            id="opt-limit-input"
+                            type="number"
+                            min="0.05"
+                            step="0.01"
+                            value={customLimit}
+                            disabled={busy || analyzing}
+                            onChange={(e) => setCustomLimit(e.target.value)}
+                          />
                         </div>
-                      ))}
-                    </div>
-
-                    <div className="opt-payoff-row">
-                      <span>
-                        Max loss <strong className="negative">${proposal.candidate.max_loss_usd}</strong>
-                      </span>
-                      <span>
-                        Max profit{' '}
-                        <strong className="positive">
-                          {proposal.candidate.max_profit_usd === 'Unlimited'
-                            ? 'Unlimited'
-                            : `$${proposal.candidate.max_profit_usd}`}
-                        </strong>
-                      </span>
-                      <span>
-                        Breakeven <strong>${proposal.candidate.breakeven_price}</strong>
-                      </span>
-                    </div>
-
-                    <div className="opt-actions">
-                      <button
-                        type="button"
-                        className="button button-primary"
-                        disabled={busy || analyzing}
-                        onClick={() => void handleApprove(proposal.proposal_id)}
-                      >
-                        {busy ? (
-                          <LoaderCircle size={15} className="spinning" />
+                        <div className="opt-limit-presets">
+                          <button
+                            type="button"
+                            className={`opt-preset-btn ${customLimit === naturalPrice ? 'active' : ''}`}
+                            disabled={busy || analyzing}
+                            onClick={() => setCustomLimit(naturalPrice)}
+                          >
+                            Natural · Fast fill (${naturalPrice})
+                          </button>
+                          <button
+                            type="button"
+                            className={`opt-preset-btn ${customLimit === midPrice ? 'active' : ''}`}
+                            disabled={busy || analyzing}
+                            onClick={() => setCustomLimit(midPrice)}
+                          >
+                            Mid (${midPrice})
+                          </button>
+                          {bufferAllowed && (
+                            <button
+                              type="button"
+                              className={`opt-preset-btn ${customLimit === bufferPrice ? 'active' : ''}`}
+                              disabled={busy || analyzing}
+                              onClick={() => setCustomLimit(bufferPrice)}
+                            >
+                              Paper buffer (${bufferPrice})
+                            </button>
+                          )}
+                        </div>
+                        {preview.error ? (
+                          <p className="opt-limit-hint is-error">{preview.error}</p>
                         ) : (
-                          <CheckCircle2 size={15} />
+                          <p className="opt-limit-hint">
+                            IBKR Paper simulates fills against natural quotes; use Natural or Paper
+                            buffer if Mid sits unfilled.
+                          </p>
                         )}
-                        Approve &amp; Submit Paper Order
-                      </button>
-                      <button
-                        type="button"
-                        className="button button-quiet"
-                        disabled={busy || analyzing}
-                        onClick={() => void handleDismiss()}
-                      >
-                        <XCircle size={15} />
-                        Dismiss
-                      </button>
+                      </div>
+
+                      <div className="opt-payoff-row">
+                        <span>
+                          Max loss <strong className="negative">${preview.maxLossUsd}</strong>
+                        </span>
+                        <span>
+                          Max profit{' '}
+                          <strong className="positive">
+                            {preview.maxProfitUsd === 'Unlimited'
+                              ? 'Unlimited'
+                              : `$${preview.maxProfitUsd}`}
+                          </strong>
+                        </span>
+                        <span>
+                          Breakeven <strong>${preview.breakeven}</strong>
+                        </span>
+                      </div>
+
+                      <div className="opt-actions">
+                        <button
+                          type="button"
+                          className="button button-primary"
+                          disabled={busy || analyzing || !preview.valid}
+                          onClick={() => void handleApprove(proposal.proposal_id, parsedLimit)}
+                        >
+                          {busy ? (
+                            <LoaderCircle size={15} className="spinning" />
+                          ) : (
+                            <CheckCircle2 size={15} />
+                          )}
+                          Approve &amp; Submit Paper Order
+                        </button>
+                        <button
+                          type="button"
+                          className="button button-quiet"
+                          disabled={busy || analyzing}
+                          onClick={() => void handleDismiss()}
+                        >
+                          <XCircle size={15} />
+                          Dismiss
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )
+                })()}
 
                 {!proposal.candidate && (
                   <div className="opt-actions">

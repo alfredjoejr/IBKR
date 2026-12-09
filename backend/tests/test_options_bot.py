@@ -13,6 +13,7 @@ from backend.app.options_bot import (
     _run_gemini_selection_sync,
     build_option_candidates,
 )
+from backend.app.providers import BrokerError
 
 
 def _sample_chain() -> tuple[list[dict[str, object]], list[dict[str, object]]]:
@@ -76,6 +77,13 @@ class OptionsCandidateBuilderTests(unittest.TestCase):
         for cand in candidates:
             self.assertLessEqual(Decimal(cand["max_loss_usd"]), Decimal("900.00"))
             self.assertGreaterEqual(cand["contracts"], 1)
+            self.assertEqual(cand["mid_price"], cand["limit_price"])
+            self.assertIn("natural_price", cand)
+            self.assertGreaterEqual(Decimal(cand["natural_price"]), Decimal("0.05"))
+            if cand["structure"] == "debit":
+                self.assertGreaterEqual(Decimal(cand["natural_price"]), Decimal(cand["mid_price"]))
+            else:
+                self.assertLessEqual(Decimal(cand["natural_price"]), Decimal(cand["mid_price"]))
 
     def test_earnings_blackout_blocks_expirations_spanning_earnings(self) -> None:
         calls, puts = _sample_chain()
@@ -262,6 +270,116 @@ class OptionsBotManagerTests(unittest.TestCase):
             ).isoformat()
             with self.assertRaises(BotSafetyError):
                 await manager.approve_proposal(user, pid2)
+
+        asyncio.run(run())
+
+    def test_approve_supports_limit_override_guards_max_loss_and_logs_timeout(self) -> None:
+        async def run() -> None:
+            exp = _future_exp(30)
+            credit_context = {
+                "symbol": "NFLX",
+                "spot_price": "60.12",
+                "return_5d_pct": -0.5,
+                "return_20d_pct": -4.9,
+                "hv_20_pct": 29.9,
+                "atm_iv_pct": 37.0,
+                "expiration": exp,
+                "dte": 30,
+                "next_earnings_date": None,
+                "days_to_earnings": None,
+                "headlines": [],
+                "analyst_summary": None,
+                "candidates": [
+                    {
+                        "candidate_id": "NFLX-BEAR-CALL",
+                        "strategy": "bear_call_spread",
+                        "strategy_label": "Bear Call Credit Spread",
+                        "structure": "credit",
+                        "expiration": exp,
+                        "dte": 30,
+                        "legs": [
+                            {"side": "SELL", "right": "C", "strike": "62.00", "bid": "1.68", "ask": "1.80", "mid": "1.74", "iv_pct": 37.0},
+                            {"side": "BUY", "right": "C", "strike": "64.00", "bid": "1.04", "ask": "1.14", "mid": "1.09", "iv_pct": 36.4},
+                        ],
+                        "limit_price": "0.65",
+                        "mid_price": "0.65",
+                        "natural_price": "0.54",
+                        "contracts": 1,
+                        "max_loss_usd": "135.00",
+                        "max_profit_usd": "65.00",
+                        "breakeven_price": "62.65",
+                    }
+                ],
+                "blackout_reason": None,
+            }
+            timeout_err = BrokerError(
+                "Options order fill timed out; cancellation confirmed and no retry was made."
+            )
+            session = SimpleNamespace(
+                connect=AsyncMock(),
+                cancel_bot_orders=AsyncMock(),
+                place_options_order=AsyncMock(
+                    side_effect=[timeout_err, ("Filled", Decimal("0.55"))]
+                ),
+                close=AsyncMock(),
+            )
+            manager = OptionsBotManager(
+                context_collector=AsyncMock(return_value=credit_context),
+                gemini_selector=AsyncMock(
+                    return_value={
+                        "decision": {
+                            "action": "propose_trade",
+                            "candidate_id": "NFLX-BEAR-CALL",
+                            "market_regime": "neutral_high_iv",
+                            "confidence": 68,
+                            "thesis": "Elevated IV bear call spread.",
+                            "key_risks": ["Upside gap"],
+                            "earnings_warning": None,
+                        },
+                        "model": "gemini-test",
+                    }
+                ),
+                rth_checker=lambda: True,
+                session_factory=lambda: session,
+                state_store=_make_store(),
+            )
+            user = SimpleNamespace(id="u-1", access_token="tok-1")
+            snap = await manager.analyze(
+                user, OptionsAnalyzeRequest(symbol="NFLX", max_loss_usd=Decimal("150.00"))
+            )
+            proposal_id = snap["active_proposal"]["proposal_id"]
+
+            # Lowering credit limit too far breaches max_loss_usd cap ($2.00 - $0.40 = $160 > $150)
+            with self.assertRaises(BotSafetyError):
+                await manager.approve_proposal(user, proposal_id, limit_price=Decimal("0.40"))
+
+            # Limit price >= spread width ($2.00) must also be rejected
+            with self.assertRaises(BotSafetyError):
+                await manager.approve_proposal(user, proposal_id, limit_price=Decimal("2.00"))
+
+            # Timeout records warning audit entry and keeps proposal active for adjustment
+            with self.assertRaises(BrokerError):
+                await manager.approve_proposal(user, proposal_id, limit_price=Decimal("0.65"))
+
+            after_timeout = await manager.snapshot()
+            self.assertIsNotNone(after_timeout["active_proposal"])
+            self.assertEqual(after_timeout["audit_log"][0]["kind"], "warning")
+            self.assertIn("Order not filled on NFLX", after_timeout["audit_log"][0]["event"])
+
+            # Retrying with natural/marketable credit limit ($0.55 -> max loss $145 <= $150) succeeds
+            after_fill = await manager.approve_proposal(
+                user, proposal_id, limit_price=Decimal("0.55")
+            )
+            self.assertIsNone(after_fill["active_proposal"])
+            self.assertEqual(len(after_fill["open_positions"]), 1)
+            pos = after_fill["open_positions"][0]
+            self.assertEqual(pos["entry_price"], "0.55")
+            self.assertEqual(pos["max_loss_usd"], "145.00")
+            self.assertEqual(pos["max_profit_usd"], "55.00")
+            self.assertEqual(
+                session.place_options_order.await_args_list[-1].kwargs["limit_price"],
+                Decimal("0.55"),
+            )
 
         asyncio.run(run())
 

@@ -386,7 +386,11 @@ async def options_bot_approve(
     user: AuthenticatedUser = Depends(require_authenticated_user),
 ) -> dict[str, Any]:
     return await _run_options_bot_action(
-        options_bot_manager.approve_proposal(user, payload.proposal_id)
+        options_bot_manager.approve_proposal(
+            user,
+            payload.proposal_id,
+            limit_price=payload.limit_price,
+        )
     )
 
 
