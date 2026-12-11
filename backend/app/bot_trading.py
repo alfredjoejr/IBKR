@@ -665,10 +665,11 @@ class IBKRExecutionSession:
         if not self._is_bot_order(trade):
             raise BotSafetyError("Refusing to cancel an order not owned by this bot.")
         current_status = str(trade.orderStatus.status)
-        if current_status in {"Filled", "Cancelled", "ApiCancelled"}:
+        if current_status in {"Filled", "Cancelled", "ApiCancelled", "Inactive"}:
             return current_status
         ib = self._require_ib()
-        ib.cancelOrder(trade.order)
+        if current_status != "PendingCancel":
+            ib.cancelOrder(trade.order)
         status = await self._wait_for_terminal(
             trade,
             timeout=ORDER_CANCEL_TIMEOUT_SECONDS,

@@ -746,6 +746,46 @@ class IBKROptionsExecutionTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_cancel_trade_skips_duplicate_cancel_when_pending_cancel(self) -> None:
+        async def run() -> None:
+            order_obj = SimpleNamespace(
+                clientId=39,
+                account="DU123456",
+                orderRef="GF-OPT-pendcancel1",
+            )
+            trade = SimpleNamespace(
+                order=order_obj,
+                orderStatus=SimpleNamespace(status="PendingCancel"),
+            )
+
+            class FakeIB:
+                def __init__(self) -> None:
+                    self.cancelled: list[object] = []
+
+                def cancelOrder(self, order: object) -> None:
+                    self.cancelled.append(order)
+
+                def isConnected(self) -> bool:
+                    return True
+
+            fake_ib = FakeIB()
+            session = IBKROptionsExecutionSession(host="127.0.0.1", port=4002, client_id=39)
+            session.ib = fake_ib
+            session.account = "DU123456"
+
+            async def transition_status() -> None:
+                await asyncio.sleep(0.05)
+                trade.orderStatus.status = "Cancelled"
+
+            updater = asyncio.create_task(transition_status())
+            status = await session._cancel_trade(trade)
+            await updater
+
+            self.assertEqual(status, "Cancelled")
+            self.assertEqual(fake_ib.cancelled, [])
+
+        asyncio.run(run())
+
 
 class OptionsSafetyHardeningTests(unittest.TestCase):
     def test_earnings_blackout_fails_closed_without_finnhub_data(self) -> None:

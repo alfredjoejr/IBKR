@@ -20,7 +20,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from .auth import AuthenticatedUser
 from .bot_trading import (
-    ORDER_CANCEL_TIMEOUT_SECONDS,
     PAPER_PORTS,
     STOP_TIMEOUT_SECONDS,
     BotOwnershipError,
@@ -39,6 +38,7 @@ OPT_ORDER_REF_PREFIX = "GF-OPT-"
 OPT_PROPOSAL_TTL_SECONDS = 900
 OPTIONS_MONITOR_INTERVAL_SECONDS = 60
 OPTIONS_ORDER_FILL_TIMEOUT_SECONDS = 45
+OPTIONS_ORDER_CANCEL_TIMEOUT_SECONDS = 15
 MAX_OPEN_OPTIONS_POSITIONS = 2
 MAX_CLOSED_OPTIONS_POSITIONS = 25
 MAX_OPTIONS_AUDIT_ITEMS = 80
@@ -1221,11 +1221,14 @@ class IBKROptionsExecutionSession:
         if not self._is_bot_order(trade):
             raise BotSafetyError("Refusing to cancel an options order not owned by this bot.")
         current_status = str(trade.orderStatus.status)
-        if current_status in {"Filled", "Cancelled", "ApiCancelled"}:
+        if current_status in {"Filled", "Cancelled", "ApiCancelled", "Inactive"}:
             return current_status
         ib = self._require_ib()
-        ib.cancelOrder(trade.order)
-        status = await self._wait_for_terminal(trade, timeout=ORDER_CANCEL_TIMEOUT_SECONDS)
+        if current_status != "PendingCancel":
+            ib.cancelOrder(trade.order)
+        status = await self._wait_for_terminal(
+            trade, timeout=OPTIONS_ORDER_CANCEL_TIMEOUT_SECONDS
+        )
         if status not in {"Cancelled", "ApiCancelled", "Filled"}:
             raise BotSafetyError("IBKR options cancellation was not confirmed.")
         return status
