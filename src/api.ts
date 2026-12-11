@@ -470,6 +470,8 @@ export type OptionsCandidate = {
   mid_price?: string
   natural_price?: string
   spread_drag_pct?: number
+  quote_source?: string
+  quote_updated_at?: string
   contracts: number
   max_loss_usd: string
   max_profit_usd: string
@@ -594,6 +596,10 @@ export function approveOptionsProposal(proposalId: string, limitPrice?: number) 
 
 export function dismissOptionsProposal() {
   return request<OptionsBotStatus>('/api/options-bot/dismiss', { method: 'POST' })
+}
+
+export function refreshOptionsProposalQuotes() {
+  return request<OptionsBotStatus>('/api/options-bot/refresh-quote', { method: 'POST' })
 }
 
 export function startOptionsMonitor() {

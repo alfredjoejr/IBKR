@@ -10,6 +10,8 @@ from backend.app.options_bot import (
     IBKROptionsExecutionSession,
     OptionsAnalyzeRequest,
     OptionsBotManager,
+    _estimate_chain_implied_spot,
+    _reprice_contracts_to_live_spot,
     _run_gemini_selection_sync,
     build_option_candidates,
 )
@@ -958,5 +960,251 @@ class OptionsSafetyHardeningTests(unittest.TestCase):
             gate.set()
             snap = await first
             self.assertEqual(len(snap["open_positions"]), 0)
+
+        asyncio.run(run())
+
+
+class OptionsLiveQuoteAndTimingTests(unittest.TestCase):
+    def test_live_spot_black_scholes_repricing_shifts_put_spread_when_spot_drops(self) -> None:
+        calls = [
+            {"strike": Decimal("120.00"), "bid": Decimal("8.40"), "ask": Decimal("8.60"), "mid": Decimal("8.50"), "iv_pct": 55.0},
+            {"strike": Decimal("125.00"), "bid": Decimal("5.40"), "ask": Decimal("5.60"), "mid": Decimal("5.50"), "iv_pct": 55.0},
+        ]
+        puts = [
+            {"strike": Decimal("120.00"), "bid": Decimal("2.90"), "ask": Decimal("3.10"), "mid": Decimal("3.00"), "iv_pct": 55.0},
+            {"strike": Decimal("125.00"), "bid": Decimal("4.90"), "ask": Decimal("5.10"), "mid": Decimal("5.00"), "iv_pct": 55.0},
+        ]
+        implied_spot = _estimate_chain_implied_spot(calls, puts, Decimal("125.00"), dte=28)
+        self.assertGreater(implied_spot, Decimal("124.50"))
+        self.assertLess(implied_spot, Decimal("126.00"))
+
+        repriced_calls = _reprice_contracts_to_live_spot(
+            calls, right="C", chain_spot=implied_spot, live_spot=Decimal("123.00"), dte=28
+        )
+        repriced_puts = _reprice_contracts_to_live_spot(
+            puts, right="P", chain_spot=implied_spot, live_spot=Decimal("123.00"), dte=28
+        )
+        self.assertLess(repriced_calls[1]["mid"], calls[1]["mid"])
+        self.assertGreater(repriced_puts[1]["mid"], puts[1]["mid"])
+        self.assertGreater(repriced_puts[0]["mid"], puts[0]["mid"])
+        # 125P/120P debit widens when spot drops $2
+        old_debit = puts[1]["mid"] - puts[0]["mid"]
+        new_debit = repriced_puts[1]["mid"] - repriced_puts[0]["mid"]
+        self.assertGreater(new_debit, old_debit)
+
+    def test_candidate_builder_requires_natural_price_within_max_loss_and_sizes_contracts(self) -> None:
+        exp = _future_exp(28)
+        # Put spread whose mid ($1.90) fits $200 max loss, while natural ($2.15) exceeds $200,
+        # alongside a narrower/cheaper spread whose natural ($1.65) fits $200.
+        puts = [
+            {"strike": Decimal("115.00"), "bid": Decimal("2.45"), "ask": Decimal("2.55"), "mid": Decimal("2.50"), "iv_pct": 40.0},
+            {"strike": Decimal("119.00"), "bid": Decimal("3.95"), "ask": Decimal("4.05"), "mid": Decimal("4.00"), "iv_pct": 40.0},
+            {"strike": Decimal("120.00"), "bid": Decimal("4.20"), "ask": Decimal("4.50"), "mid": Decimal("4.35"), "iv_pct": 40.0},
+            {"strike": Decimal("125.00"), "bid": Decimal("6.10"), "ask": Decimal("6.40"), "mid": Decimal("6.25"), "iv_pct": 40.0},
+        ]
+        settings = OptionsAnalyzeRequest(
+            symbol="NVDA",
+            max_loss_usd=Decimal("200.00"),
+            allowed_strategies="spreads_only",
+        )
+        candidates, _ = build_option_candidates(
+            symbol="NVDA",
+            spot_price=Decimal("126.00"),
+            expiration=exp,
+            dte=28,
+            calls=[],
+            puts=puts,
+            settings=settings,
+        )
+        bear_put = next(c for c in candidates if c["strategy"] == "bear_put_spread")
+        self.assertLessEqual(Decimal(bear_put["natural_price"]) * Decimal("100"), Decimal("200.00"))
+
+        # With $350 budget on a $1.65 natural spread ($165/ct), natural 2x=$330 <= $350, whereas on $310 budget contracts=1
+        tight_settings = OptionsAnalyzeRequest(
+            symbol="NVDA",
+            max_loss_usd=Decimal("310.00"),
+            allowed_strategies="spreads_only",
+        )
+        sized_candidates, _ = build_option_candidates(
+            symbol="NVDA",
+            spot_price=Decimal("126.00"),
+            expiration=exp,
+            dte=28,
+            calls=[],
+            puts=[
+                {"strike": Decimal("115.00"), "bid": Decimal("2.45"), "ask": Decimal("2.55"), "mid": Decimal("2.50"), "iv_pct": 40.0},
+                {"strike": Decimal("119.00"), "bid": Decimal("3.95"), "ask": Decimal("4.05"), "mid": Decimal("4.00"), "iv_pct": 40.0},
+            ],
+            settings=tight_settings,
+        )
+        sized_put = next(c for c in sized_candidates if c["strategy"] == "bear_put_spread")
+        self.assertEqual(sized_put["contracts"], 1)
+
+    def test_quote_legs_uses_model_greeks_and_two_phase_wait_separates_pending_submit(self) -> None:
+        async def run() -> None:
+            cancelled_opts: list[object] = []
+
+            class FakeQuoteIB:
+                def isConnected(self) -> bool:
+                    return True
+
+                async def qualifyContractsAsync(self, contract: object) -> list[object]:
+                    contract.conId = 2001 if getattr(contract, "strike", 0) == 125.0 else 2002
+                    return [contract]
+
+                def reqMarketDataType(self, _mdt: int) -> None:
+                    return None
+
+                def reqMktData(self, contract: object, _g: str, _s: bool, _r: bool) -> object:
+                    if getattr(contract, "strike", 0) == 125.0:
+                        return SimpleNamespace(
+                            contract=contract,
+                            marketDataType=3,
+                            bid=8.10,
+                            ask=8.30,
+                            modelGreeks=SimpleNamespace(optPrice=8.65, impliedVol=0.63, undPrice=124.85),
+                        )
+                    return SimpleNamespace(
+                        contract=contract,
+                        marketDataType=3,
+                        bid=5.95,
+                        ask=6.15,
+                        modelGreeks=SimpleNamespace(optPrice=6.40, impliedVol=0.64, undPrice=124.85),
+                    )
+
+                def cancelMktData(self, contract: object) -> None:
+                    cancelled_opts.append(contract)
+
+            session = IBKROptionsExecutionSession(host="127.0.0.1", port=4002, client_id=39)
+            session.ib = FakeQuoteIB()
+            session.account = "DU123456"
+
+            quote_res = await session.quote_legs(
+                symbol="NVDA",
+                expiration="2027-01-08",
+                legs=[
+                    {"side": "BUY", "right": "P", "strike": "125.00"},
+                    {"side": "SELL", "right": "P", "strike": "120.00"},
+                ],
+            )
+            self.assertIsNotNone(quote_res)
+            assert quote_res is not None
+            self.assertEqual(quote_res["quote_source"], "ibkr_live")
+            self.assertEqual(quote_res["spot_price"], "124.85")
+            self.assertEqual(quote_res["legs"][0]["mid"], "8.65")
+            self.assertEqual(quote_res["legs"][0]["bid"], "8.55")
+            self.assertEqual(quote_res["legs"][0]["ask"], "8.75")
+            self.assertEqual(len(cancelled_opts), 2)
+
+            # Verify two-phase wait handles PendingSubmit -> Submitted -> Filled without expiring early
+            trade = SimpleNamespace(orderStatus=SimpleNamespace(status="PendingSubmit"))
+
+            async def progress_order() -> None:
+                await asyncio.sleep(0.25)
+                trade.orderStatus.status = "Submitted"
+                await asyncio.sleep(0.25)
+                trade.orderStatus.status = "Filled"
+
+            with (
+                patch("backend.app.options_bot.OPTIONS_ORDER_ACCEPT_TIMEOUT_SECONDS", 1.0),
+                patch("backend.app.options_bot.OPTIONS_ORDER_FILL_TIMEOUT_SECONDS", 0.35),
+            ):
+                prog = asyncio.create_task(progress_order())
+                final_status = await session._wait_for_order_execution(trade)
+                await prog
+            self.assertEqual(final_status, "Filled")
+
+        asyncio.run(run())
+
+    def test_approve_preflight_refreshes_stale_limit_and_refresh_endpoint_updates_quotes(self) -> None:
+        async def run() -> None:
+            exp = _future_exp(28)
+            live_legs = [
+                {"side": "BUY", "right": "P", "strike": "125.00", "bid": "8.55", "ask": "8.75", "mid": "8.65", "iv_pct": 63.0},
+                {"side": "SELL", "right": "P", "strike": "120.00", "bid": "6.30", "ask": "6.50", "mid": "6.40", "iv_pct": 64.0},
+            ]
+            session = SimpleNamespace(
+                connect=AsyncMock(),
+                option_positions=AsyncMock(return_value=[]),
+                cancel_bot_orders=AsyncMock(),
+                quote_legs=AsyncMock(
+                    return_value={
+                        "legs": live_legs,
+                        "spot_price": "124.85",
+                        "quote_source": "ibkr_live",
+                    }
+                ),
+                place_options_order=AsyncMock(),
+                close=AsyncMock(),
+            )
+            manager = OptionsBotManager(
+                rth_checker=lambda: True,
+                session_factory=lambda: session,
+                state_store=_make_store(),
+            )
+            user = SimpleNamespace(id="u-1", access_token="tok-1")
+            manager._owner_id = "u-1"
+            manager._access_token = "tok-1"
+            manager._state["active_proposal"] = {
+                "proposal_id": "prop-stale-nvda",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+                "symbol": "NVDA",
+                "model": "gemini-test",
+                "action": "propose_trade",
+                "market_regime": "bearish",
+                "confidence": 75,
+                "thesis": "Bearish setup.",
+                "key_risks": [],
+                "earnings_warning": None,
+                "market_context": {
+                    "spot_price": "126.00",
+                    "return_5d_pct": -1.0,
+                    "return_20d_pct": -2.0,
+                    "hv_20_pct": 35.0,
+                    "atm_iv_pct": 55.0,
+                    "expiration": exp,
+                    "dte": 28,
+                    "next_earnings_date": None,
+                    "days_to_earnings": None,
+                    "candidate_count": 1,
+                },
+                "candidate": {
+                    "candidate_id": "NVDA-BEAR-PUT",
+                    "strategy": "bear_put_spread",
+                    "strategy_label": "Bear Put Debit Spread",
+                    "structure": "debit",
+                    "expiration": exp,
+                    "dte": 28,
+                    "legs": [
+                        {"side": "BUY", "right": "P", "strike": "125.00", "bid": "7.90", "ask": "8.05", "mid": "7.98", "iv_pct": 63.0},
+                        {"side": "SELL", "right": "P", "strike": "120.00", "bid": "6.00", "ask": "6.15", "mid": "6.08", "iv_pct": 64.0},
+                    ],
+                    "limit_price": "1.92",
+                    "mid_price": "1.90",
+                    "natural_price": "2.05",
+                    "contracts": 1,
+                    "max_loss_usd": "190.00",
+                    "max_profit_usd": "310.00",
+                    "breakeven_price": "123.10",
+                },
+                "max_loss_budget_usd": "300.00",
+                "exit_rules": {"take_profit_pct": 40, "stop_loss_pct": 50, "min_dte_exit": 3},
+            }
+
+            with self.assertRaises(BrokerError) as err_ctx:
+                await manager.approve_proposal(user, "prop-stale-nvda", limit_price=Decimal("1.92"))
+            self.assertIn("Live IBKR quotes moved above your $1.92 limit", str(err_ctx.exception))
+            session.place_options_order.assert_not_awaited()
+
+            refreshed = await manager.snapshot()
+            cand = refreshed["active_proposal"]["candidate"]
+            self.assertEqual(cand["mid_price"], "2.25")
+            self.assertEqual(cand["natural_price"], "2.45")
+            self.assertEqual(cand["quote_source"], "ibkr_live")
+
+            snap2 = await manager.refresh_proposal_quotes(user)
+            self.assertEqual(snap2["active_proposal"]["candidate"]["natural_price"], "2.45")
+            self.assertIn("Refreshed NVDA option quotes", snap2["audit_log"][0]["event"])
 
         asyncio.run(run())

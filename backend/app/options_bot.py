@@ -29,7 +29,7 @@ from .bot_trading import (
     _validate_cent_decimal,
     is_us_regular_trading_hours,
 )
-from .providers import BrokerError
+from .providers import BrokerError, fetch_finnhub_quote
 from .research import FinnhubResearchProvider
 
 logger = logging.getLogger(__name__)
@@ -37,8 +37,10 @@ logger = logging.getLogger(__name__)
 OPT_ORDER_REF_PREFIX = "GF-OPT-"
 OPT_PROPOSAL_TTL_SECONDS = 900
 OPTIONS_MONITOR_INTERVAL_SECONDS = 60
+OPTIONS_ORDER_ACCEPT_TIMEOUT_SECONDS = 30
 OPTIONS_ORDER_FILL_TIMEOUT_SECONDS = 45
 OPTIONS_ORDER_CANCEL_TIMEOUT_SECONDS = 15
+RISK_FREE_RATE = 0.045
 MAX_OPEN_OPTIONS_POSITIONS = 2
 MAX_CLOSED_OPTIONS_POSITIONS = 25
 MAX_OPTIONS_AUDIT_ITEMS = 80
@@ -137,6 +139,102 @@ def _finite_dec(raw: Any) -> Decimal | None:
     return dec
 
 
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _bs_option_price(
+    spot: float,
+    strike: float,
+    t_years: float,
+    rate: float,
+    sigma: float,
+    right: Literal["C", "P"],
+) -> float:
+    """Compute European Black-Scholes option value for live-spot delta repricing."""
+    if spot <= 0.0 or strike <= 0.0:
+        return 0.0
+    if t_years <= 1e-6 or sigma <= 1e-4:
+        return max(0.0, (spot - strike) if right == "C" else (strike - spot))
+    sqrt_t = math.sqrt(t_years)
+    d1 = (math.log(spot / strike) + (rate + 0.5 * sigma * sigma) * t_years) / (sigma * sqrt_t)
+    d2 = d1 - sigma * sqrt_t
+    if right == "C":
+        return max(0.0, spot * _norm_cdf(d1) - strike * math.exp(-rate * t_years) * _norm_cdf(d2))
+    return max(0.0, strike * math.exp(-rate * t_years) * _norm_cdf(-d2) - spot * _norm_cdf(-d1))
+
+
+def _estimate_chain_implied_spot(
+    calls: list[dict[str, Any]],
+    puts: list[dict[str, Any]],
+    fallback_spot: Decimal,
+    dte: int,
+) -> Decimal:
+    """Recover the underlying price embedded in a delayed option chain via put-call parity."""
+    call_map = {c["strike"]: c for c in calls if isinstance(c.get("strike"), Decimal)}
+    put_map = {p["strike"]: p for p in puts if isinstance(p.get("strike"), Decimal)}
+    common = sorted(
+        set(call_map) & set(put_map),
+        key=lambda strike: abs(strike - fallback_spot),
+    )[:5]
+    if not common:
+        return fallback_spot
+    discount = Decimal(str(math.exp(-RISK_FREE_RATE * (max(1, dte) / 365.0))))
+    samples = sorted(
+        (
+            call_map[k]["mid"] - put_map[k]["mid"] + k * discount
+            for k in common
+        )
+    )
+    median_spot = samples[len(samples) // 2]
+    return _round_cent(median_spot) if median_spot > 0 else fallback_spot
+
+
+def _reprice_contracts_to_live_spot(
+    contracts: list[dict[str, Any]],
+    *,
+    right: Literal["C", "P"],
+    chain_spot: Decimal,
+    live_spot: Decimal,
+    dte: int,
+) -> list[dict[str, Any]]:
+    """Shift delayed chain bid/ask/mid quotes to a real-time underlying spot using Black-Scholes."""
+    if chain_spot <= 0 or live_spot <= 0 or abs(live_spot - chain_spot) < Decimal("0.05"):
+        return contracts
+    t_years = max(1, dte) / 365.0
+    s_old = float(chain_spot)
+    s_new = float(live_spot)
+    updated: list[dict[str, Any]] = []
+    for item in contracts:
+        strike = item["strike"]
+        k_val = float(strike)
+        sigma = max(0.08, min(3.0, float(item.get("iv_pct", 0.0) or 30.0) / 100.0))
+        dv = Decimal(
+            str(
+                _bs_option_price(s_new, k_val, t_years, RISK_FREE_RATE, sigma, right)
+                - _bs_option_price(s_old, k_val, t_years, RISK_FREE_RATE, sigma, right)
+            )
+        )
+        half_spread = max(Decimal("0.01"), (item["ask"] - item["bid"]) / Decimal("2"))
+        intrinsic = (
+            max(Decimal("0"), live_spot - strike)
+            if right == "C"
+            else max(Decimal("0"), strike - live_spot)
+        )
+        new_mid = _round_cent(max(Decimal("0.05"), intrinsic, item["mid"] + dv))
+        new_bid = _round_cent(max(Decimal("0.01"), new_mid - half_spread))
+        new_ask = _round_cent(max(new_bid, new_mid + half_spread))
+        updated.append(
+            {
+                **item,
+                "bid": new_bid,
+                "ask": new_ask,
+                "mid": new_mid,
+            }
+        )
+    return updated
+
+
 def _nearest_contract(
     contracts: list[dict[str, Any]], target: Decimal
 ) -> dict[str, Any] | None:
@@ -191,17 +289,24 @@ def _select_best_spread(
                 if nat >= width:
                     continue
                 drag_ratio = max(Decimal("0"), (nat - net) / net)
+                nat_max_loss_per_ct = nat * Decimal("100")
             else:
                 nat = _round_cent(a["bid"] - w["ask"])
                 if nat < Decimal("0.05"):
                     continue
                 drag_ratio = max(Decimal("0"), (net - nat) / net)
+                nat_max_loss_per_ct = (width - nat) * Decimal("100")
             max_loss_per_ct = (
                 net * Decimal("100")
                 if structure == "debit"
                 else (width - net) * Decimal("100")
             )
-            if max_loss_per_ct <= 0 or max_loss_per_ct > max_loss_usd:
+            if (
+                max_loss_per_ct <= 0
+                or max_loss_per_ct > max_loss_usd
+                or nat_max_loss_per_ct <= 0
+                or nat_max_loss_per_ct > max_loss_usd
+            ):
                 continue
             tier = 0 if drag_ratio <= Decimal("0.12") else 1
             score = (
@@ -233,7 +338,7 @@ def _nearest_affordable_contract(
     affordable = [
         c
         for c in (pool or contracts)
-        if c["mid"] >= Decimal("0.10") and c["mid"] * Decimal("100") <= max_loss_usd
+        if c["mid"] >= Decimal("0.10") and max(c["mid"], c["ask"]) * Decimal("100") <= max_loss_usd
     ]
     if not affordable:
         return None
@@ -396,22 +501,33 @@ def _finalize_candidate(
     max_profit_per_contract: Decimal | None,
     breakeven: Decimal,
     max_loss_usd: Decimal,
+    quote_source: str = "yahoo_delayed",
 ) -> dict[str, Any] | None:
     limit_clean = _round_cent(limit_price)
     if limit_clean < Decimal("0.05") or max_loss_per_contract <= 0:
         return None
-    contracts = min(5, int((max_loss_usd // max_loss_per_contract)))
+    natural_price = _compute_natural_open_price(legs, structure)
+    try:
+        nat_loss_per_contract, _, _ = _evaluate_candidate_economics(
+            legs=legs,
+            structure=structure,
+            contracts=1,
+            limit_price=natural_price,
+        )
+    except BotSafetyError:
+        nat_loss_per_contract = max_loss_per_contract
+    effective_sizing_loss = max(max_loss_per_contract, nat_loss_per_contract)
+    contracts = min(5, int((max_loss_usd // effective_sizing_loss)))
     if contracts < 1:
         return None
     total_max_loss = _round_cent(max_loss_per_contract * contracts)
-    if total_max_loss > max_loss_usd:
+    if total_max_loss > max_loss_usd or _round_cent(nat_loss_per_contract * contracts) > max_loss_usd:
         return None
     max_profit_str = (
         "Unlimited"
         if max_profit_per_contract is None
         else str(_round_cent(max_profit_per_contract * contracts))
     )
-    natural_price = _compute_natural_open_price(legs, structure)
     spread_drag_pct = round(
         float(abs(natural_price - limit_clean) / limit_clean * Decimal("100")),
         1,
@@ -428,6 +544,8 @@ def _finalize_candidate(
         "mid_price": str(limit_clean),
         "natural_price": str(natural_price),
         "spread_drag_pct": spread_drag_pct,
+        "quote_source": quote_source,
+        "quote_updated_at": datetime.now(timezone.utc).isoformat(),
         "contracts": contracts,
         "max_loss_usd": str(total_max_loss),
         "max_profit_usd": max_profit_str,
@@ -447,6 +565,7 @@ def build_option_candidates(
     days_to_earnings: int | None = None,
     next_earnings_date: str | None = None,
     earnings_checked: bool = True,
+    quote_source: str = "yahoo_delayed",
 ) -> tuple[list[dict[str, Any]], str | None]:
     if settings.earnings_blackout and not earnings_checked:
         return (
@@ -496,6 +615,7 @@ def build_option_candidates(
                 max_profit_per_contract=(width - debit) * Decimal("100"),
                 breakeven=long_c["strike"] + debit,
                 max_loss_usd=settings.max_loss_usd,
+                quote_source=quote_source,
             )
             if cand is not None:
                 candidates.append(cand)
@@ -526,6 +646,7 @@ def build_option_candidates(
                 max_profit_per_contract=(width - debit) * Decimal("100"),
                 breakeven=long_p["strike"] - debit,
                 max_loss_usd=settings.max_loss_usd,
+                quote_source=quote_source,
             )
             if cand is not None:
                 candidates.append(cand)
@@ -556,6 +677,7 @@ def build_option_candidates(
                 max_profit_per_contract=credit * Decimal("100"),
                 breakeven=short_put["strike"] - credit,
                 max_loss_usd=settings.max_loss_usd,
+                quote_source=quote_source,
             )
             if cand is not None:
                 candidates.append(cand)
@@ -586,6 +708,7 @@ def build_option_candidates(
                 max_profit_per_contract=credit * Decimal("100"),
                 breakeven=short_call["strike"] + credit,
                 max_loss_usd=settings.max_loss_usd,
+                quote_source=quote_source,
             )
             if cand is not None:
                 candidates.append(cand)
@@ -612,6 +735,7 @@ def build_option_candidates(
                 max_profit_per_contract=None,
                 breakeven=single_c["strike"] + single_c["mid"],
                 max_loss_usd=settings.max_loss_usd,
+                quote_source=quote_source,
             )
             if cand is not None:
                 candidates.append(cand)
@@ -640,6 +764,7 @@ def build_option_candidates(
                 * Decimal("100"),
                 breakeven=single_p["strike"] - single_p["mid"],
                 max_loss_usd=settings.max_loss_usd,
+                quote_source=quote_source,
             )
             if cand is not None:
                 candidates.append(cand)
@@ -652,8 +777,8 @@ def _extract_liquid_contracts(
 ) -> list[dict[str, Any]]:
     if df is None or getattr(df, "empty", True):
         return []
-    low_bound = spot * Decimal("0.85")
-    high_bound = spot * Decimal("1.15")
+    low_bound = spot * Decimal("0.82")
+    high_bound = spot * Decimal("1.18")
     contracts: list[dict[str, Any]] = []
     for _, row in df.iterrows():
         strike = _finite_dec(row.get("strike") if hasattr(row, "get") else None)
@@ -775,6 +900,7 @@ def _yahoo_chain_marks(symbol: str, expiration: str) -> dict[str, Any]:
 
     chain = yf.Ticker(symbol).option_chain(expiration)
     marks: dict[str, dict[str, Decimal]] = {}
+    iv_by_key: dict[str, float] = {}
     for right, frame in (("C", getattr(chain, "calls", None)), ("P", getattr(chain, "puts", None))):
         if frame is None or getattr(frame, "empty", True):
             continue
@@ -783,9 +909,12 @@ def _yahoo_chain_marks(symbol: str, expiration: str) -> dict[str, Any]:
             bid = _finite_dec(row.get("bid") if hasattr(row, "get") else None)
             ask = _finite_dec(row.get("ask") if hasattr(row, "get") else None)
             last = _finite_dec(row.get("lastPrice") if hasattr(row, "get") else None)
+            iv_raw = _finite_dec(row.get("impliedVolatility") if hasattr(row, "get") else None)
             if strike is None:
                 continue
             key = f"{right}:{_round_cent(strike)}"
+            if iv_raw is not None and iv_raw > 0:
+                iv_by_key[key] = float(iv_raw)
             if bid is not None and ask is not None and bid > 0 and ask >= bid:
                 marks[key] = {
                     "bid": _round_cent(bid),
@@ -799,6 +928,64 @@ def _yahoo_chain_marks(symbol: str, expiration: str) -> dict[str, Any]:
                     "ask": last_clean,
                     "mid": last_clean,
                 }
+
+    finnhub_key = os.getenv("FINNHUB_API_KEY", "").strip()
+    if finnhub_key and marks:
+        try:
+            resp = httpx.get(
+                "https://finnhub.io/api/v1/quote",
+                params={"symbol": symbol.strip().upper(), "token": finnhub_key},
+                timeout=4.0,
+            )
+            payload = resp.json() if resp.status_code == 200 else None
+            live_c = _finite_dec(payload.get("c")) if isinstance(payload, dict) else None
+            if live_c is not None and live_c > 0:
+                live_spot = _round_cent(live_c)
+                dte = max(1, _compute_dte(expiration))
+                discount = Decimal(str(math.exp(-RISK_FREE_RATE * (dte / 365.0))))
+                call_strikes: dict[Decimal, Decimal] = {}
+                put_strikes: dict[Decimal, Decimal] = {}
+                for k, quote in marks.items():
+                    r_side, s_str = k.split(":", 1)
+                    s_dec = Decimal(s_str)
+                    if r_side == "C":
+                        call_strikes[s_dec] = quote["mid"]
+                    elif r_side == "P":
+                        put_strikes[s_dec] = quote["mid"]
+                common = sorted(
+                    set(call_strikes) & set(put_strikes),
+                    key=lambda s: abs(s - live_spot),
+                )[:5]
+                if common:
+                    samples = sorted(call_strikes[s] - put_strikes[s] + s * discount for s in common)
+                    chain_spot = _round_cent(samples[len(samples) // 2])
+                    if chain_spot > 0 and abs(live_spot - chain_spot) >= Decimal("0.05"):
+                        t_years = dte / 365.0
+                        s_old, s_new = float(chain_spot), float(live_spot)
+                        for k, quote in marks.items():
+                            r_side, s_str = k.split(":", 1)
+                            strike_dec = Decimal(s_str)
+                            right_lit: Literal["C", "P"] = "C" if r_side == "C" else "P"
+                            sigma = max(0.08, min(3.0, iv_by_key.get(k, 0.30)))
+                            dv = Decimal(
+                                str(
+                                    _bs_option_price(s_new, float(strike_dec), t_years, RISK_FREE_RATE, sigma, right_lit)
+                                    - _bs_option_price(s_old, float(strike_dec), t_years, RISK_FREE_RATE, sigma, right_lit)
+                                )
+                            )
+                            half_spread = max(Decimal("0.01"), (quote["ask"] - quote["bid"]) / Decimal("2"))
+                            intrinsic = (
+                                max(Decimal("0"), live_spot - strike_dec)
+                                if right_lit == "C"
+                                else max(Decimal("0"), strike_dec - live_spot)
+                            )
+                            new_mid = _round_cent(max(Decimal("0.01"), intrinsic, quote["mid"] + dv))
+                            new_bid = _round_cent(max(Decimal("0.01"), new_mid - half_spread))
+                            new_ask = _round_cent(max(new_bid, new_mid + half_spread))
+                            marks[k] = {"bid": new_bid, "ask": new_ask, "mid": new_mid}
+        except Exception:
+            pass
+
     return marks
 
 
@@ -882,15 +1069,48 @@ async def collect_options_context(
 
     finnhub_key = os.getenv("FINNHUB_API_KEY", "").strip()
     earnings_checked = False
+    quote_source = "yahoo_delayed"
     if finnhub_key:
         async with httpx.AsyncClient(timeout=10.0) as client:
             provider = FinnhubResearchProvider(client, finnhub_key)
-            news_res, analyst_res, catalysts_res = await asyncio.gather(
+            news_res, analyst_res, catalysts_res, quote_res = await asyncio.gather(
                 provider.news(symbol),
                 provider.analyst_ratings(symbol),
                 provider.upcoming_catalysts(symbol),
+                fetch_finnhub_quote(symbol, finnhub_key, client=client),
                 return_exceptions=True,
             )
+        if isinstance(quote_res, dict):
+            live_c = _finite_dec(quote_res.get("current_price"))
+            if live_c is not None and live_c > 0:
+                live_spot = _round_cent(live_c)
+                chain_spot = _estimate_chain_implied_spot(
+                    market_data["calls"],
+                    market_data["puts"],
+                    market_data["spot_price"],
+                    market_data["dte"],
+                )
+                market_data["calls"] = _reprice_contracts_to_live_spot(
+                    market_data["calls"],
+                    right="C",
+                    chain_spot=chain_spot,
+                    live_spot=live_spot,
+                    dte=market_data["dte"],
+                )
+                market_data["puts"] = _reprice_contracts_to_live_spot(
+                    market_data["puts"],
+                    right="P",
+                    chain_spot=chain_spot,
+                    live_spot=live_spot,
+                    dte=market_data["dte"],
+                )
+                market_data["spot_price"] = live_spot
+                atm_c = _nearest_contract(market_data["calls"], live_spot)
+                atm_p = _nearest_contract(market_data["puts"], live_spot)
+                iv_samples = [c["iv_pct"] for c in (atm_c, atm_p) if c is not None and c["iv_pct"] > 0]
+                if iv_samples:
+                    market_data["atm_iv_pct"] = round(sum(iv_samples) / len(iv_samples), 1)
+                quote_source = "finnhub_live_bs"
         if isinstance(news_res, dict) and news_res.get("status") == "available":
             for item in news_res.get("items", [])[:5]:
                 headline = item.get("headline")
@@ -930,11 +1150,13 @@ async def collect_options_context(
         days_to_earnings=days_to_earnings,
         next_earnings_date=next_earnings_date,
         earnings_checked=earnings_checked,
+        quote_source=quote_source,
     )
 
     return {
         "symbol": symbol,
         "spot_price": str(market_data["spot_price"]),
+        "quote_source": quote_source,
         "return_5d_pct": market_data["return_5d_pct"],
         "return_20d_pct": market_data["return_20d_pct"],
         "hv_20_pct": market_data["hv_20_pct"],
@@ -1217,6 +1439,169 @@ class IBKROptionsExecutionSession:
                 "IBKR did not confirm the options order's final status before timeout."
             ) from exc
 
+    async def _wait_for_order_execution(self, trade: Any) -> str:
+        terminal = {"Filled", "Cancelled", "ApiCancelled", "Inactive"}
+        pending_accept = {"", "PendingSubmit", "ApiPending"}
+
+        async def wait_accepted() -> str:
+            while True:
+                status = str(trade.orderStatus.status)
+                if status in terminal or status not in pending_accept:
+                    return status
+                await asyncio.sleep(0.1)
+
+        try:
+            accepted_status = await asyncio.wait_for(
+                wait_accepted(), timeout=OPTIONS_ORDER_ACCEPT_TIMEOUT_SECONDS
+            )
+        except TimeoutError as exc:
+            raise BotSafetyError(
+                "IBKR did not accept the options order before timeout."
+            ) from exc
+
+        if accepted_status in terminal:
+            return accepted_status
+        return await self._wait_for_terminal(
+            trade, timeout=OPTIONS_ORDER_FILL_TIMEOUT_SECONDS
+        )
+
+    async def quote_legs(
+        self,
+        *,
+        symbol: str,
+        expiration: str,
+        legs: list[dict[str, Any]],
+        timeout: float = 4.5,
+    ) -> dict[str, Any] | None:
+        ib = self._require_ib()
+        if not hasattr(ib, "reqMktData") or not hasattr(ib, "reqMarketDataType"):
+            return None
+        normalized_symbol = _normalize_bot_symbol(symbol)
+        yyyymmdd = expiration.replace("-", "")
+        if len(yyyymmdd) != 8 or not yyyymmdd.isdigit() or not legs:
+            return None
+
+        try:
+            from ib_async import Option
+        except ImportError:
+            return None
+
+        qualified_contracts: list[Any] = []
+        subscribed = False
+        try:
+            for leg in legs:
+                opt = Option(
+                    normalized_symbol,
+                    yyyymmdd,
+                    float(Decimal(str(leg["strike"]))),
+                    str(leg["right"]),
+                    "SMART",
+                    multiplier="100",
+                    currency="USD",
+                )
+                qualified = await ib.qualifyContractsAsync(opt)
+                if not qualified:
+                    return None
+                qualified_contracts.append(qualified[0])
+
+            ib.reqMarketDataType(3)
+            tickers = [ib.reqMktData(opt, "", False, False) for opt in qualified_contracts]
+            subscribed = True
+
+            deadline = time.monotonic() + timeout
+            early_model_deadline = time.monotonic() + 2.7
+            while time.monotonic() < deadline:
+                all_have_live = True
+                all_have_model_and_nbbo = True
+                all_have_any = True
+                for t in tickers:
+                    bid_dec = _finite_dec(getattr(t, "bid", None))
+                    ask_dec = _finite_dec(getattr(t, "ask", None))
+                    has_nbbo = bid_dec is not None and ask_dec is not None and 0 < bid_dec <= ask_dec
+                    is_live_nbbo = getattr(t, "marketDataType", None) in {1, 2} and has_nbbo
+                    mg = getattr(t, "modelGreeks", None)
+                    opt_price = _finite_dec(getattr(mg, "optPrice", None)) if mg else None
+                    has_model = opt_price is not None and opt_price > 0
+                    if not is_live_nbbo:
+                        all_have_live = False
+                    if not (has_model and has_nbbo):
+                        all_have_model_and_nbbo = False
+                    if not (has_model or has_nbbo):
+                        all_have_any = False
+                if all_have_live or all_have_model_and_nbbo:
+                    break
+                if time.monotonic() >= early_model_deadline and all_have_any:
+                    break
+                await asyncio.sleep(0.15)
+
+            updated_legs: list[dict[str, Any]] = []
+            und_price: Decimal | None = None
+            for leg, t in zip(legs, tickers):
+                bid_dec = _finite_dec(getattr(t, "bid", None))
+                ask_dec = _finite_dec(getattr(t, "ask", None))
+                has_nbbo = bid_dec is not None and ask_dec is not None and 0 < bid_dec <= ask_dec
+                mg = getattr(t, "modelGreeks", None)
+                opt_price = _finite_dec(getattr(mg, "optPrice", None)) if mg else None
+                mg_iv = _finite_dec(getattr(mg, "impliedVol", None)) if mg else None
+                mg_und = _finite_dec(getattr(mg, "undPrice", None)) if mg else None
+                if mg_und is not None and mg_und > 0:
+                    und_price = _round_cent(mg_und)
+
+                if has_nbbo:
+                    half_spread = max(Decimal("0.01"), (ask_dec - bid_dec) / Decimal("2"))
+                else:
+                    leg_bid = _finite_dec(leg.get("bid"))
+                    leg_ask = _finite_dec(leg.get("ask"))
+                    if leg_bid is not None and leg_ask is not None and leg_ask >= leg_bid:
+                        half_spread = max(Decimal("0.01"), (leg_ask - leg_bid) / Decimal("2"))
+                    else:
+                        half_spread = None
+
+                iv_pct = round(float(leg.get("iv_pct", 0.0) or 0.0), 1)
+                if mg_iv is not None and mg_iv > 0:
+                    iv_pct = round(float(mg_iv * Decimal("100")), 1)
+
+                if getattr(t, "marketDataType", None) in {1, 2} and has_nbbo:
+                    bid = _round_cent(bid_dec)
+                    ask = _round_cent(ask_dec)
+                    mid = _round_cent((bid + ask) / Decimal("2"))
+                elif opt_price is not None and opt_price > 0:
+                    mid = _round_cent(max(Decimal("0.05"), opt_price))
+                    eff_half = half_spread if half_spread is not None else max(Decimal("0.02"), _round_cent(mid * Decimal("0.02")))
+                    bid = _round_cent(max(Decimal("0.01"), mid - eff_half))
+                    ask = _round_cent(max(bid, mid + eff_half))
+                elif has_nbbo:
+                    bid = _round_cent(bid_dec)
+                    ask = _round_cent(ask_dec)
+                    mid = _round_cent((bid + ask) / Decimal("2"))
+                else:
+                    return None
+
+                updated_legs.append(
+                    {
+                        **leg,
+                        "bid": str(bid),
+                        "ask": str(ask),
+                        "mid": str(mid),
+                        "iv_pct": iv_pct,
+                    }
+                )
+
+            return {
+                "legs": updated_legs,
+                "spot_price": str(und_price) if und_price is not None else None,
+                "quote_source": "ibkr_live",
+            }
+        except Exception:
+            return None
+        finally:
+            if subscribed and hasattr(ib, "cancelMktData"):
+                for opt in qualified_contracts:
+                    try:
+                        ib.cancelMktData(opt)
+                    except Exception:
+                        pass
+
     async def _cancel_trade(self, trade: Any) -> str:
         if not self._is_bot_order(trade):
             raise BotSafetyError("Refusing to cancel an options order not owned by this bot.")
@@ -1343,9 +1728,7 @@ class IBKROptionsExecutionSession:
             ) from exc
 
         try:
-            status = await self._wait_for_terminal(
-                trade, timeout=OPTIONS_ORDER_FILL_TIMEOUT_SECONDS
-            )
+            status = await self._wait_for_order_execution(trade)
             if status == "Filled":
                 self._record_avg_fill_price(trade)
                 return status, self.last_fill_price or clean_limit
@@ -1490,6 +1873,61 @@ def _make_default_options_session() -> IBKROptionsExecutionSession:
 def _compute_dte(expiration: str) -> int:
     today = datetime.now(timezone.utc).date()
     return (date.fromisoformat(expiration) - today).days
+
+
+def _apply_live_legs_to_proposal(
+    proposal: dict[str, Any], quote_data: dict[str, Any]
+) -> tuple[Decimal, Decimal]:
+    """Update a proposal candidate's leg quotes, mid/natural prices, and contract sizing in place."""
+    candidate = proposal["candidate"]
+    live_legs = copy.deepcopy(quote_data["legs"])
+    structure: Literal["debit", "credit"] = candidate["structure"]
+    if len(live_legs) == 1:
+        live_mid = _round_cent(Decimal(str(live_legs[0]["mid"])))
+    else:
+        width = abs(Decimal(str(live_legs[1]["strike"])) - Decimal(str(live_legs[0]["strike"])))
+        raw_mid = Decimal(str(live_legs[0]["mid"])) - Decimal(str(live_legs[1]["mid"]))
+        live_mid = min(max(Decimal("0.05"), width - Decimal("0.05")), max(Decimal("0.05"), _round_cent(raw_mid)))
+
+    live_natural = _compute_natural_open_price(live_legs, structure)
+    contracts = int(candidate["contracts"])
+    budget_cap = Decimal(str(proposal.get("max_loss_budget_usd") or candidate["max_loss_usd"]))
+    mid_loss_1x, _, _ = _evaluate_candidate_economics(
+        legs=live_legs, structure=structure, contracts=1, limit_price=live_mid
+    )
+    nat_loss_1x, _, _ = _evaluate_candidate_economics(
+        legs=live_legs, structure=structure, contracts=1, limit_price=live_natural
+    )
+    sizing_loss_1x = max(mid_loss_1x, nat_loss_1x)
+    while contracts > 1 and sizing_loss_1x * contracts > budget_cap:
+        contracts -= 1
+
+    total_max_loss, max_profit_str, breakeven = _evaluate_candidate_economics(
+        legs=live_legs, structure=structure, contracts=contracts, limit_price=live_mid
+    )
+    spread_drag_pct = (
+        round(float(abs(live_natural - live_mid) / live_mid * Decimal("100")), 1)
+        if live_mid > 0
+        else 0.0
+    )
+
+    candidate["legs"] = live_legs
+    candidate["mid_price"] = str(live_mid)
+    candidate["limit_price"] = str(live_mid)
+    candidate["natural_price"] = str(live_natural)
+    candidate["spread_drag_pct"] = spread_drag_pct
+    candidate["quote_source"] = quote_data.get("quote_source", "ibkr_live")
+    candidate["quote_updated_at"] = datetime.now(timezone.utc).isoformat()
+    candidate["contracts"] = contracts
+    candidate["max_loss_usd"] = str(total_max_loss)
+    candidate["max_profit_usd"] = max_profit_str
+    candidate["breakeven_price"] = str(breakeven)
+
+    spot_str = quote_data.get("spot_price")
+    if spot_str and isinstance(proposal.get("market_context"), dict):
+        proposal["market_context"]["spot_price"] = spot_str
+
+    return live_mid, live_natural
 
 
 class OptionsBotManager:
@@ -1740,6 +2178,88 @@ class OptionsBotManager:
         await self._save(user.id, user.access_token)
         return await self.snapshot()
 
+    async def refresh_proposal_quotes(self, user: AuthenticatedUser) -> dict[str, Any]:
+        await self._ensure_loaded(user)
+        async with self._lock:
+            proposal = copy.deepcopy(self._state.get("active_proposal"))
+        if (
+            not proposal
+            or proposal.get("action") != "propose_trade"
+            or not proposal.get("candidate")
+        ):
+            raise BotSafetyError("No active trade proposal to refresh.")
+
+        candidate = proposal["candidate"]
+        quote_data: dict[str, Any] | None = None
+
+        session = self._session_factory()
+        if hasattr(session, "quote_legs"):
+            try:
+                await session.connect()
+                try:
+                    quote_data = await session.quote_legs(
+                        symbol=proposal["symbol"],
+                        expiration=candidate["expiration"],
+                        legs=candidate["legs"],
+                    )
+                finally:
+                    try:
+                        await session.close()
+                    except Exception:
+                        pass
+            except (BrokerError, BotSafetyError):
+                quote_data = None
+
+        if quote_data is None:
+            try:
+                marks = await asyncio.to_thread(
+                    self._chain_mark_fetcher,
+                    proposal["symbol"],
+                    candidate["expiration"],
+                )
+            except Exception as exc:
+                raise BrokerError("Could not refresh option quotes right now.") from exc
+            refreshed_legs: list[dict[str, Any]] = []
+            for leg in candidate["legs"]:
+                key = f"{leg['right']}:{_round_cent(Decimal(str(leg['strike'])))}"
+                unpacked = _unpack_chain_quote(marks.get(key))
+                if unpacked is None:
+                    raise BrokerError(
+                        f"Missing refreshed quote for {proposal['symbol']} {leg['strike']}{leg['right']}."
+                    )
+                refreshed_legs.append(
+                    {
+                        **leg,
+                        "bid": str(unpacked["bid"]),
+                        "ask": str(unpacked["ask"]),
+                        "mid": str(unpacked["mid"]),
+                    }
+                )
+            quote_data = {
+                "legs": refreshed_legs,
+                "spot_price": None,
+                "quote_source": (
+                    "finnhub_live_bs"
+                    if os.getenv("FINNHUB_API_KEY", "").strip()
+                    else "yahoo_delayed"
+                ),
+            }
+
+        async with self._lock:
+            current = self._state.get("active_proposal")
+            if not current or current.get("proposal_id") != proposal.get("proposal_id"):
+                raise BotSafetyError("Active proposal changed while refreshing quotes.")
+            live_mid, live_natural = _apply_live_legs_to_proposal(current, quote_data)
+            src = current["candidate"].get("quote_source", "live")
+            self._state["last_error"] = None
+            self._audit_locked(
+                f"Refreshed {proposal['symbol']} option quotes",
+                f"Mid ${live_mid} · Natural ${live_natural} ({src}).",
+                kind="info",
+            )
+        await self._save(user.id, user.access_token)
+        return await self.snapshot()
+
     async def dismiss_proposal(self, user: AuthenticatedUser) -> dict[str, Any]:
         await self._ensure_loaded(user)
         async with self._lock:
@@ -1751,6 +2271,88 @@ class OptionsBotManager:
                     "User dismissed proposal without submitting an order.",
                     kind="info",
                 )
+        await self._save(user.id, user.access_token)
+        return await self.snapshot()
+
+    async def refresh_proposal_quotes(self, user: AuthenticatedUser) -> dict[str, Any]:
+        await self._ensure_loaded(user)
+        async with self._lock:
+            proposal = copy.deepcopy(self._state.get("active_proposal"))
+        if (
+            not proposal
+            or proposal.get("action") != "propose_trade"
+            or not proposal.get("candidate")
+        ):
+            raise BotSafetyError("No active trade proposal to refresh.")
+
+        candidate = proposal["candidate"]
+        quote_data: dict[str, Any] | None = None
+
+        session = self._session_factory()
+        if hasattr(session, "quote_legs"):
+            try:
+                await session.connect()
+                try:
+                    quote_data = await session.quote_legs(
+                        symbol=proposal["symbol"],
+                        expiration=candidate["expiration"],
+                        legs=candidate["legs"],
+                    )
+                finally:
+                    try:
+                        await session.close()
+                    except Exception:
+                        pass
+            except (BrokerError, BotSafetyError):
+                quote_data = None
+
+        if quote_data is None:
+            try:
+                marks = await asyncio.to_thread(
+                    self._chain_mark_fetcher,
+                    proposal["symbol"],
+                    candidate["expiration"],
+                )
+            except Exception as exc:
+                raise BrokerError("Could not refresh option quotes right now.") from exc
+            refreshed_legs: list[dict[str, Any]] = []
+            for leg in candidate["legs"]:
+                key = f"{leg['right']}:{_round_cent(Decimal(str(leg['strike'])))}"
+                unpacked = _unpack_chain_quote(marks.get(key))
+                if unpacked is None:
+                    raise BrokerError(
+                        f"Missing refreshed quote for {proposal['symbol']} {leg['strike']}{leg['right']}."
+                    )
+                refreshed_legs.append(
+                    {
+                        **leg,
+                        "bid": str(unpacked["bid"]),
+                        "ask": str(unpacked["ask"]),
+                        "mid": str(unpacked["mid"]),
+                    }
+                )
+            quote_data = {
+                "legs": refreshed_legs,
+                "spot_price": None,
+                "quote_source": (
+                    "finnhub_live_bs"
+                    if os.getenv("FINNHUB_API_KEY", "").strip()
+                    else "yahoo_delayed"
+                ),
+            }
+
+        async with self._lock:
+            current = self._state.get("active_proposal")
+            if not current or current.get("proposal_id") != proposal.get("proposal_id"):
+                raise BotSafetyError("Active proposal changed while refreshing quotes.")
+            live_mid, live_natural = _apply_live_legs_to_proposal(current, quote_data)
+            src = current["candidate"].get("quote_source", "live")
+            self._state["last_error"] = None
+            self._audit_locked(
+                f"Refreshed {proposal['symbol']} option quotes",
+                f"Mid ${live_mid} · Natural ${live_natural} ({src}).",
+                kind="info",
+            )
         await self._save(user.id, user.access_token)
         return await self.snapshot()
 
@@ -1808,6 +2410,7 @@ class OptionsBotManager:
 
         order_ref = f"{OPT_ORDER_REF_PREFIX}{uuid4().hex[:20]}"
         session = self._session_factory()
+        live_natural_hint: Decimal | None = None
         try:
             await session.connect()
             try:
@@ -1836,16 +2439,72 @@ class OptionsBotManager:
                             "reconcile in IBKR before opening a new trade."
                         )
                 await session.cancel_bot_orders()
-                status, fill_price = await session.place_options_order(
-                    symbol=proposal["symbol"],
-                    expiration=candidate["expiration"],
-                    legs=candidate["legs"],
-                    structure=candidate["structure"],
-                    open_or_close="OPEN",
-                    contracts=contracts,
-                    limit_price=effective_limit,
-                    order_ref=order_ref,
-                )
+                if hasattr(session, "quote_legs"):
+                    quote_data = await session.quote_legs(
+                        symbol=proposal["symbol"],
+                        expiration=candidate["expiration"],
+                        legs=candidate["legs"],
+                    )
+                    if quote_data is not None:
+                        async with self._lock:
+                            current = self._state.get("active_proposal")
+                            if (
+                                isinstance(current, dict)
+                                and current.get("proposal_id") == proposal_id
+                                and current.get("candidate")
+                            ):
+                                live_mid, live_natural = _apply_live_legs_to_proposal(current, quote_data)
+                                candidate = copy.deepcopy(current["candidate"])
+                                proposal["market_context"] = copy.deepcopy(current.get("market_context"))
+                            else:
+                                live_mid, live_natural = _apply_live_legs_to_proposal(proposal, quote_data)
+                        live_natural_hint = live_natural
+                        contracts = int(candidate["contracts"])
+                        total_max_loss, total_max_profit_str, _ = _evaluate_candidate_economics(
+                            legs=candidate["legs"],
+                            structure=candidate["structure"],
+                            contracts=contracts,
+                            limit_price=effective_limit,
+                        )
+                        if total_max_loss > budget_cap:
+                            raise BotSafetyError(
+                                f"Updated sizing (${effective_limit}) exceeds the ${budget_cap} max-loss cap."
+                            )
+                        if (
+                            candidate["structure"] == "debit"
+                            and effective_limit < live_mid - Decimal("0.05")
+                        ):
+                            raise BrokerError(
+                                f"Live IBKR quotes moved above your ${effective_limit} limit "
+                                f"(live mid ${live_mid}, live IBKR natural ${live_natural}). "
+                                "Proposal prices were refreshed — review the updated limit and approve again."
+                            )
+                        if (
+                            candidate["structure"] == "credit"
+                            and effective_limit > live_mid + Decimal("0.05")
+                        ):
+                            raise BrokerError(
+                                f"Live IBKR quotes moved below your ${effective_limit} credit limit "
+                                f"(live mid ${live_mid}, live IBKR natural ${live_natural}). "
+                                "Proposal prices were refreshed — review the updated limit and approve again."
+                            )
+                try:
+                    status, fill_price = await session.place_options_order(
+                        symbol=proposal["symbol"],
+                        expiration=candidate["expiration"],
+                        legs=candidate["legs"],
+                        structure=candidate["structure"],
+                        open_or_close="OPEN",
+                        contracts=contracts,
+                        limit_price=effective_limit,
+                        order_ref=order_ref,
+                    )
+                except BrokerError as order_exc:
+                    if live_natural_hint is not None and "live IBKR natural" not in str(order_exc):
+                        raise BrokerError(
+                            f"{order_exc} (Live IBKR natural price is ~${live_natural_hint}.)"
+                        ) from order_exc
+                    raise
             finally:
                 try:
                     await session.close()
@@ -1914,6 +2573,88 @@ class OptionsBotManager:
                     f"{candidate['strategy_label']} did not fill; proposal cleared.",
                     kind="warning",
                 )
+        await self._save(user.id, user.access_token)
+        return await self.snapshot()
+
+    async def refresh_proposal_quotes(self, user: AuthenticatedUser) -> dict[str, Any]:
+        await self._ensure_loaded(user)
+        async with self._lock:
+            proposal = copy.deepcopy(self._state.get("active_proposal"))
+        if (
+            not proposal
+            or proposal.get("action") != "propose_trade"
+            or not proposal.get("candidate")
+        ):
+            raise BotSafetyError("No active trade proposal to refresh.")
+
+        candidate = proposal["candidate"]
+        quote_data: dict[str, Any] | None = None
+
+        session = self._session_factory()
+        if hasattr(session, "quote_legs"):
+            try:
+                await session.connect()
+                try:
+                    quote_data = await session.quote_legs(
+                        symbol=proposal["symbol"],
+                        expiration=candidate["expiration"],
+                        legs=candidate["legs"],
+                    )
+                finally:
+                    try:
+                        await session.close()
+                    except Exception:
+                        pass
+            except (BrokerError, BotSafetyError):
+                quote_data = None
+
+        if quote_data is None:
+            try:
+                marks = await asyncio.to_thread(
+                    self._chain_mark_fetcher,
+                    proposal["symbol"],
+                    candidate["expiration"],
+                )
+            except Exception as exc:
+                raise BrokerError("Could not refresh option quotes right now.") from exc
+            refreshed_legs: list[dict[str, Any]] = []
+            for leg in candidate["legs"]:
+                key = f"{leg['right']}:{_round_cent(Decimal(str(leg['strike'])))}"
+                unpacked = _unpack_chain_quote(marks.get(key))
+                if unpacked is None:
+                    raise BrokerError(
+                        f"Missing refreshed quote for {proposal['symbol']} {leg['strike']}{leg['right']}."
+                    )
+                refreshed_legs.append(
+                    {
+                        **leg,
+                        "bid": str(unpacked["bid"]),
+                        "ask": str(unpacked["ask"]),
+                        "mid": str(unpacked["mid"]),
+                    }
+                )
+            quote_data = {
+                "legs": refreshed_legs,
+                "spot_price": None,
+                "quote_source": (
+                    "finnhub_live_bs"
+                    if os.getenv("FINNHUB_API_KEY", "").strip()
+                    else "yahoo_delayed"
+                ),
+            }
+
+        async with self._lock:
+            current = self._state.get("active_proposal")
+            if not current or current.get("proposal_id") != proposal.get("proposal_id"):
+                raise BotSafetyError("Active proposal changed while refreshing quotes.")
+            live_mid, live_natural = _apply_live_legs_to_proposal(current, quote_data)
+            src = current["candidate"].get("quote_source", "live")
+            self._state["last_error"] = None
+            self._audit_locked(
+                f"Refreshed {proposal['symbol']} option quotes",
+                f"Mid ${live_mid} · Natural ${live_natural} ({src}).",
+                kind="info",
+            )
         await self._save(user.id, user.access_token)
         return await self.snapshot()
 
@@ -2075,6 +2816,45 @@ class OptionsBotManager:
                     if not has_live_leg:
                         broker_already_flat = True
                 if not broker_already_flat:
+                    if hasattr(session, "quote_legs"):
+                        live_quote = await session.quote_legs(
+                            symbol=position["symbol"],
+                            expiration=position["expiration"],
+                            legs=position["legs"],
+                        )
+                        if live_quote and live_quote.get("legs"):
+                            live_legs = live_quote["legs"]
+                            live_chain_map = {
+                                f"{leg['right']}:{_round_cent(Decimal(str(leg['strike'])))}": {
+                                    "bid": Decimal(str(leg["bid"])),
+                                    "ask": Decimal(str(leg["ask"])),
+                                    "mid": Decimal(str(leg["mid"])),
+                                }
+                                for leg in live_legs
+                            }
+                            if len(live_legs) == 1:
+                                live_mark = _round_cent(Decimal(str(live_legs[0]["mid"])))
+                            else:
+                                live_mark = max(
+                                    Decimal("0.01"),
+                                    _round_cent(Decimal(str(live_legs[0]["mid"])) - Decimal(str(live_legs[1]["mid"]))),
+                                )
+                            async with self._lock:
+                                for stored in self._state["open_positions"]:
+                                    if stored.get("position_id") == position.get("position_id"):
+                                        stored["legs"] = copy.deepcopy(live_legs)
+                                        stored["mark_price"] = str(live_mark)
+                                        _enrich_position_close_estimates(stored, live_chain_map)
+                                        break
+                            if limit_price_override is None:
+                                live_nat_close = _compute_natural_close_price(
+                                    live_legs,
+                                    position["structure"],
+                                    live_chain_map,
+                                )
+                                close_limit = self._marketable_close_limit(
+                                    position, live_mark, live_nat_close
+                                )
                     status, fill_price = await session.place_options_order(
                         symbol=position["symbol"],
                         expiration=position["expiration"],
@@ -2365,6 +3145,88 @@ class OptionsBotManager:
         await self._save(user.id, user.access_token)
         return await self.snapshot()
 
+    async def refresh_proposal_quotes(self, user: AuthenticatedUser) -> dict[str, Any]:
+        await self._ensure_loaded(user)
+        async with self._lock:
+            proposal = copy.deepcopy(self._state.get("active_proposal"))
+        if (
+            not proposal
+            or proposal.get("action") != "propose_trade"
+            or not proposal.get("candidate")
+        ):
+            raise BotSafetyError("No active trade proposal to refresh.")
+
+        candidate = proposal["candidate"]
+        quote_data: dict[str, Any] | None = None
+
+        session = self._session_factory()
+        if hasattr(session, "quote_legs"):
+            try:
+                await session.connect()
+                try:
+                    quote_data = await session.quote_legs(
+                        symbol=proposal["symbol"],
+                        expiration=candidate["expiration"],
+                        legs=candidate["legs"],
+                    )
+                finally:
+                    try:
+                        await session.close()
+                    except Exception:
+                        pass
+            except (BrokerError, BotSafetyError):
+                quote_data = None
+
+        if quote_data is None:
+            try:
+                marks = await asyncio.to_thread(
+                    self._chain_mark_fetcher,
+                    proposal["symbol"],
+                    candidate["expiration"],
+                )
+            except Exception as exc:
+                raise BrokerError("Could not refresh option quotes right now.") from exc
+            refreshed_legs: list[dict[str, Any]] = []
+            for leg in candidate["legs"]:
+                key = f"{leg['right']}:{_round_cent(Decimal(str(leg['strike'])))}"
+                unpacked = _unpack_chain_quote(marks.get(key))
+                if unpacked is None:
+                    raise BrokerError(
+                        f"Missing refreshed quote for {proposal['symbol']} {leg['strike']}{leg['right']}."
+                    )
+                refreshed_legs.append(
+                    {
+                        **leg,
+                        "bid": str(unpacked["bid"]),
+                        "ask": str(unpacked["ask"]),
+                        "mid": str(unpacked["mid"]),
+                    }
+                )
+            quote_data = {
+                "legs": refreshed_legs,
+                "spot_price": None,
+                "quote_source": (
+                    "finnhub_live_bs"
+                    if os.getenv("FINNHUB_API_KEY", "").strip()
+                    else "yahoo_delayed"
+                ),
+            }
+
+        async with self._lock:
+            current = self._state.get("active_proposal")
+            if not current or current.get("proposal_id") != proposal.get("proposal_id"):
+                raise BotSafetyError("Active proposal changed while refreshing quotes.")
+            live_mid, live_natural = _apply_live_legs_to_proposal(current, quote_data)
+            src = current["candidate"].get("quote_source", "live")
+            self._state["last_error"] = None
+            self._audit_locked(
+                f"Refreshed {proposal['symbol']} option quotes",
+                f"Mid ${live_mid} · Natural ${live_natural} ({src}).",
+                kind="info",
+            )
+        await self._save(user.id, user.access_token)
+        return await self.snapshot()
+
     async def stop_monitor(self, user: AuthenticatedUser) -> dict[str, Any]:
         await self._ensure_loaded(user)
         async with self._lock:
@@ -2383,6 +3245,88 @@ class OptionsBotManager:
         async with self._lock:
             self._state["monitor_state"] = "stopped"
             self._audit_locked("Exit manager stopped", "Background monitor stopped.", kind="info")
+        await self._save(user.id, user.access_token)
+        return await self.snapshot()
+
+    async def refresh_proposal_quotes(self, user: AuthenticatedUser) -> dict[str, Any]:
+        await self._ensure_loaded(user)
+        async with self._lock:
+            proposal = copy.deepcopy(self._state.get("active_proposal"))
+        if (
+            not proposal
+            or proposal.get("action") != "propose_trade"
+            or not proposal.get("candidate")
+        ):
+            raise BotSafetyError("No active trade proposal to refresh.")
+
+        candidate = proposal["candidate"]
+        quote_data: dict[str, Any] | None = None
+
+        session = self._session_factory()
+        if hasattr(session, "quote_legs"):
+            try:
+                await session.connect()
+                try:
+                    quote_data = await session.quote_legs(
+                        symbol=proposal["symbol"],
+                        expiration=candidate["expiration"],
+                        legs=candidate["legs"],
+                    )
+                finally:
+                    try:
+                        await session.close()
+                    except Exception:
+                        pass
+            except (BrokerError, BotSafetyError):
+                quote_data = None
+
+        if quote_data is None:
+            try:
+                marks = await asyncio.to_thread(
+                    self._chain_mark_fetcher,
+                    proposal["symbol"],
+                    candidate["expiration"],
+                )
+            except Exception as exc:
+                raise BrokerError("Could not refresh option quotes right now.") from exc
+            refreshed_legs: list[dict[str, Any]] = []
+            for leg in candidate["legs"]:
+                key = f"{leg['right']}:{_round_cent(Decimal(str(leg['strike'])))}"
+                unpacked = _unpack_chain_quote(marks.get(key))
+                if unpacked is None:
+                    raise BrokerError(
+                        f"Missing refreshed quote for {proposal['symbol']} {leg['strike']}{leg['right']}."
+                    )
+                refreshed_legs.append(
+                    {
+                        **leg,
+                        "bid": str(unpacked["bid"]),
+                        "ask": str(unpacked["ask"]),
+                        "mid": str(unpacked["mid"]),
+                    }
+                )
+            quote_data = {
+                "legs": refreshed_legs,
+                "spot_price": None,
+                "quote_source": (
+                    "finnhub_live_bs"
+                    if os.getenv("FINNHUB_API_KEY", "").strip()
+                    else "yahoo_delayed"
+                ),
+            }
+
+        async with self._lock:
+            current = self._state.get("active_proposal")
+            if not current or current.get("proposal_id") != proposal.get("proposal_id"):
+                raise BotSafetyError("Active proposal changed while refreshing quotes.")
+            live_mid, live_natural = _apply_live_legs_to_proposal(current, quote_data)
+            src = current["candidate"].get("quote_source", "live")
+            self._state["last_error"] = None
+            self._audit_locked(
+                f"Refreshed {proposal['symbol']} option quotes",
+                f"Mid ${live_mid} · Natural ${live_natural} ({src}).",
+                kind="info",
+            )
         await self._save(user.id, user.access_token)
         return await self.snapshot()
 

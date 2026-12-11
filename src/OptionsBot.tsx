@@ -6,6 +6,7 @@ import {
   ClipboardList,
   LoaderCircle,
   Play,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Square,
@@ -18,6 +19,7 @@ import {
   dismissOptionsProposal,
   getOptionsBotStatus,
   getSavedWatchlistSymbols,
+  refreshOptionsProposalQuotes,
   startOptionsMonitor,
   stopOptionsMonitor,
   type OptionsAnalyzeRequest,
@@ -131,10 +133,11 @@ function OptionsBot() {
   const [form, setForm] = useState<OptionsAnalyzeRequest>(initialForm)
   const [watchlistChips, setWatchlistChips] = useState<string[]>(['MSFT', 'AAPL', 'NVDA', 'AMD'])
   const [status, setStatus] = useState<OptionsBotStatus | null>(null)
-  const [limitDraft, setLimitDraft] = useState<{ proposalId: string; value: string } | null>(null)
+  const [limitDraft, setLimitDraft] = useState<{ key: string; value: string } | null>(null)
   const [closeLimitDrafts, setCloseLimitDrafts] = useState<Record<string, string>>({})
   const [closingId, setClosingId] = useState<string | null>(null)
   const [analyzing, setAnalyzing] = useState(false)
+  const [refreshingQuote, setRefreshingQuote] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -225,6 +228,20 @@ function OptionsBot() {
     }
   }
 
+  async function handleRefreshQuote() {
+    setRefreshingQuote(true)
+    setError('')
+    try {
+      const next = await refreshOptionsProposalQuotes()
+      setStatus(next)
+      setLimitDraft(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to refresh live option quotes.')
+    } finally {
+      setRefreshingQuote(false)
+    }
+  }
+
   async function handleToggleMonitor() {
     setBusy(true)
     setError('')
@@ -249,6 +266,11 @@ function OptionsBot() {
       setStatus(await closeOptionsPosition(positionId, limitPrice))
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to close position.')
+      setCloseLimitDrafts((prev) => {
+        const next = { ...prev }
+        delete next[positionId]
+        return next
+      })
       void getOptionsBotStatus()
         .then(setStatus)
         .catch(() => {
@@ -573,15 +595,22 @@ function OptionsBot() {
                     naturalPrice,
                     budgetCap,
                   )
+                  const draftKey = `${proposal.proposal_id}:${cand.quote_updated_at ?? ''}`
                   const defaultLimit = naturalPreview.valid
                     ? naturalPrice
                     : cand.limit_price
                   const customLimit =
-                    limitDraft?.proposalId === proposal.proposal_id
+                    limitDraft?.key === draftKey
                       ? limitDraft.value
                       : defaultLimit
                   const setCustomLimit = (value: string) =>
-                    setLimitDraft({ proposalId: proposal.proposal_id, value })
+                    setLimitDraft({ key: draftKey, value })
+                  const quoteSourceLabel =
+                    cand.quote_source === 'ibkr_live'
+                      ? 'IBKR live'
+                      : cand.quote_source === 'finnhub_live_bs'
+                        ? 'Live spot-adjusted'
+                        : 'Delayed chain'
                   const midNum = Number(midPrice)
                   const naturalNum = Number(naturalPrice)
                   const midNatPrice = (Math.round(((midNum + naturalNum) / 2) * 100) / 100).toFixed(2)
@@ -653,14 +682,28 @@ function OptionsBot() {
 
                       <div className="opt-limit-editor">
                         <div className="opt-limit-row">
-                          <label htmlFor="opt-limit-input">Order limit price (USD)</label>
+                          <div className="opt-limit-label-group">
+                            <label htmlFor="opt-limit-input">Order limit price (USD)</label>
+                            <span className={`opt-quote-badge src-${cand.quote_source ?? 'yahoo_delayed'}`}>
+                              {quoteSourceLabel}
+                            </span>
+                            <button
+                              type="button"
+                              className="opt-refresh-btn"
+                              disabled={busy || analyzing || refreshingQuote}
+                              onClick={() => void handleRefreshQuote()}
+                            >
+                              <RefreshCw size={11} className={refreshingQuote ? 'spinning' : ''} />
+                              Refresh quote
+                            </button>
+                          </div>
                           <input
                             id="opt-limit-input"
                             type="number"
                             min="0.05"
                             step="0.01"
                             value={customLimit}
-                            disabled={busy || analyzing}
+                            disabled={busy || analyzing || refreshingQuote}
                             onChange={(e) => setCustomLimit(e.target.value)}
                           />
                         </div>
@@ -704,6 +747,12 @@ function OptionsBot() {
                         </div>
                         {preview.error ? (
                           <p className="opt-limit-hint is-error">{preview.error}</p>
+                        ) : !naturalPreview.valid ? (
+                          <p className="opt-limit-hint is-error">
+                            Natural (${naturalPrice}) exceeds your ${budgetCap.toFixed(2)} max-loss
+                            cap, so limit defaulted to Mid (${midPrice}). Raise Max loss per trade
+                            or re-analyze for faster paper fills.
+                          </p>
                         ) : (
                           <p className="opt-limit-hint">
                             IBKR Paper simulates fills against natural quotes; use Natural or Paper
@@ -733,7 +782,7 @@ function OptionsBot() {
                         <button
                           type="button"
                           className="button button-primary"
-                          disabled={busy || analyzing || !preview.valid}
+                          disabled={busy || analyzing || refreshingQuote || !preview.valid}
                           onClick={() => void handleApprove(proposal.proposal_id, parsedLimit)}
                         >
                           {busy ? (

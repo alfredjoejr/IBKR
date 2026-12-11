@@ -416,9 +416,59 @@
 
 .opt-limit-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
+}
+
+.opt-limit-label-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.opt-quote-badge {
+  padding: 2px 7px;
+  border: 1px solid var(--stroke);
+  border-radius: 999px;
+  color: var(--muted);
+  background: #131722;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.opt-quote-badge.src-ibkr_live,
+.opt-quote-badge.src-finnhub_live_bs {
+  border-color: rgba(34, 197, 94, 0.34);
+  color: var(--green);
+  background: rgba(34, 197, 94, 0.12);
+}
+
+.opt-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--stroke);
+  border-radius: 999px;
+  color: var(--text);
+  background: #131722;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.opt-refresh-btn:hover:not(:disabled) {
+  border-color: var(--accent-text);
+  color: var(--text-strong);
+}
+
+.opt-refresh-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .opt-limit-row label {

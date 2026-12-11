@@ -443,6 +443,13 @@ async def options_bot_dismiss(
     return await _run_options_bot_action(options_bot_manager.dismiss_proposal(user))
 
 
+@app.post("/api/options-bot/refresh-quote")
+async def options_bot_refresh_quote(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> dict[str, Any]:
+    return await _run_options_bot_action(options_bot_manager.refresh_proposal_quotes(user))
+
+
 @app.post("/api/options-bot/monitor/start")
 async def options_bot_monitor_start(
     user: AuthenticatedUser = Depends(require_authenticated_user),
